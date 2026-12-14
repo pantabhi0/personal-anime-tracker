@@ -265,6 +265,26 @@
     return parts.join(" · ");
   }
 
+  var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  function airingChip(e) {
+    if (!e.next_airing_at) return "";
+    var d = new Date(e.next_airing_at * 1000);
+    if (isNaN(d.getTime())) return "";
+    var now = new Date();
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    var day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    var diff = Math.round((day - today) / 86400000);
+    var label, cls = "airing-chip";
+    if (diff === 0) { label = "Today"; cls += " today"; }
+    else if (diff === 1) { label = "Tomorrow"; cls += " tomorrow"; }
+    else { label = WEEKDAYS[d.getDay()]; }
+    var when = d.toLocaleString(undefined, {
+      weekday: "short", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit"
+    });
+    return '<span class="' + cls + '" title="Next episode ' + esc(when) + '">' + label + "</span>";
+  }
+
   function renderLibrary() {
     var c = counts();
     $("#count-all").textContent = "(" + c.all + ")";
@@ -308,7 +328,7 @@
         (e.favorite ? "♥" : "♡") + "</button>";
       var next = e.next_on_disk ? '<div class="card-next">next ep ' + esc(e.next_on_disk) + "</div>" : "";
       return '<div class="card' + (state.selectedKey === e.key ? " selected" : "") + '" role="option" tabindex="-1" data-key="' + esc(e.key) + '" data-index="' + i + '">' +
-        '<div class="cover-plate">' + cover + stamp + favBtn + "</div>" +
+        '<div class="cover-plate">' + cover + airingChip(e) + stamp + favBtn + "</div>" +
         '<div class="card-title">' + esc(e.title || e.name) + "</div>" +
         '<div class="card-meta">' + esc(metaLine(e)) + "</div>" +
         '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +

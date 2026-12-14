@@ -263,6 +263,15 @@ main { padding: 0 20px 32px; }
   font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em;
   padding: 2px 6px; background: var(--ink-1);
 }
+.airing-chip {
+  position: absolute; top: 8px; left: 8px;
+  border: 1px solid var(--line); color: var(--muted);
+  font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em;
+  padding: 2px 6px; background: var(--ink-1);
+}
+.airing-chip.today, .airing-chip.tomorrow {
+  border-color: var(--accent-text); color: var(--accent-text);
+}
 .card-fav {
   position: absolute; top: 8px; right: 8px;
   width: 30px; height: 30px;
