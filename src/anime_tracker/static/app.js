@@ -1129,6 +1129,28 @@
     var timer = null;
     function runSearch() {
       var q = input.value.trim();
+      var urlMatch = q.match(/anilist\.co\/anime\/(\d+)/i);
+      if (urlMatch) {
+        var pinId = urlMatch[1];
+        results.innerHTML =
+          '<div class="candidate-row" data-id="' + esc(pinId) + '">' +
+          '<span><span class="c-title">Pin AniList #' + esc(pinId) + "</span><br>" +
+          '<span class="c-meta">' + esc(q) + "</span></span></div>";
+        results.querySelector(".candidate-row").addEventListener("click", function () {
+          api("/api/pin", { method: "POST", body: { key: show.key, url_or_id: q } })
+            .then(function () {
+              closeOverlay("#pin-dialog");
+              afterDetailMutation("Pinned AniList #" + pinId + ".");
+            })
+            .catch(toastError);
+        });
+        return;
+      }
+      if (/anilist\.co/i.test(q)) {
+        results.innerHTML =
+          '<span class="error-text">That looks like an AniList link, but not an anime one — expected anilist.co/anime/&lt;id&gt;.</span>';
+        return;
+      }
       if (q.length < 2) { results.innerHTML = '<span class="muted">Type at least 2 characters.</span>'; return; }
       results.innerHTML = '<span class="muted">Searching…</span>';
       api("/api/search?q=" + encodeURIComponent(q)).then(function (data) {
