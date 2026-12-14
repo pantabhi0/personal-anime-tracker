@@ -94,9 +94,14 @@ def register(app, services: TrackerServices) -> None:
         entry, err = require_entry(services, body.get("key"))
         if err is not None:
             return err
-        anilist_id = body.get("anilist_id")
-        if not _is_int(anilist_id) or anilist_id <= 0:
-            return error_response("AniList id must be a positive integer.", 400)
+        if body.get("url_or_id") is not None:
+            anilist_id = metadata.anilist_id_from_url(body.get("url_or_id"))
+            if anilist_id is None:
+                return error_response("Provide a valid AniList anime URL or id.", 400)
+        else:
+            anilist_id = body.get("anilist_id")
+            if not _is_int(anilist_id) or anilist_id <= 0:
+                return error_response("AniList id must be a positive integer.", 400)
         fetched = services.client.fetch_by_id(anilist_id)
         if fetched is None:
             message = getattr(services.client, "last_error", "") or "Could not fetch that AniList entry."

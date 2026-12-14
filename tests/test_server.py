@@ -450,6 +450,27 @@ def test_pin_bad_id_400(library_client):
     assert http.post("/api/pin", json={"key": key, "anilist_id": 99}).status_code == 502
 
 
+def test_pin_by_url_roundtrip(library_client):
+    http, fake, key = library_client
+    resp = http.post(
+        "/api/pin",
+        json={"key": key, "url_or_id": "https://anilist.co/anime/1/Some-Show"},
+    )
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["anilist_id"] == 1
+    assert fake.by_id_calls == [1]
+    assert _services(http).meta_store.pinned_id(key) == 1
+
+
+def test_pin_bad_url_400(library_client):
+    http, fake, key = library_client
+    for bad in ("https://example.com/anime/1", "https://anilist.co/manga/1", "not a url", ""):
+        resp = http.post("/api/pin", json={"key": key, "url_or_id": bad})
+        assert resp.status_code == 400, bad
+    assert fake.by_id_calls == []
+    assert _services(http).meta_store.pinned_id(key) is None
+
+
 def test_refresh_one_populates_meta(library_client):
     http, fake, key = library_client
     resp = http.post("/api/refresh-one", json={"key": key})
