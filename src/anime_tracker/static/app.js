@@ -300,11 +300,16 @@
         ? '<img src="' + esc(e.cover) + '" alt="" loading="lazy">'
         : '<div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div>";
       var stamp = e.finished ? '<span class="finished-stamp">FINISHED</span>' : "";
+      var favBtn =
+        '<button type="button" class="card-fav' + (e.favorite ? " is-fav" : "") +
+        '" data-key="' + esc(e.key) + '" tabindex="-1" aria-pressed="' + (e.favorite ? "true" : "false") +
+        '" aria-label="' + esc(e.favorite ? "Unfavorite " : "Favorite ") + esc(e.title || e.name) +
+        '" title="' + esc(e.favorite ? "Unfavorite" : "Favorite") + '">' +
+        (e.favorite ? "♥" : "♡") + "</button>";
       var next = e.next_on_disk ? '<div class="card-next">next ep ' + esc(e.next_on_disk) + "</div>" : "";
-      var fav = e.favorite ? ' <span class="fav-mark" title="Favorite">♥</span>' : "";
       return '<div class="card' + (state.selectedKey === e.key ? " selected" : "") + '" role="option" tabindex="-1" data-key="' + esc(e.key) + '" data-index="' + i + '">' +
-        '<div class="cover-plate">' + cover + stamp + "</div>" +
-        '<div class="card-title">' + esc(e.title || e.name) + fav + "</div>" +
+        '<div class="cover-plate">' + cover + stamp + favBtn + "</div>" +
+        '<div class="card-title">' + esc(e.title || e.name) + "</div>" +
         '<div class="card-meta">' + esc(metaLine(e)) + "</div>" +
         '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
         next +
@@ -321,6 +326,19 @@
       card.addEventListener("click", function () {
         selectEntry(card.getAttribute("data-key"), false);
         openDetail(card.getAttribute("data-key"));
+      });
+    });
+    grid.querySelectorAll(".card-fav").forEach(function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        toggleFavorite(btn.getAttribute("data-key")).then(function () {
+          btn.disabled = false;
+        }, function () {
+          btn.disabled = false;
+        });
       });
     });
   }

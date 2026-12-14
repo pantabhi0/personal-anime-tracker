@@ -258,12 +258,21 @@ main { padding: 0 20px 32px; }
 .progress-rule.complete > div { background: var(--ok); }
 .card-next { color: var(--accent-text); font-family: var(--font-mono); font-size: 11px; margin-top: 5px; }
 .finished-stamp {
-  position: absolute; top: 8px; right: 8px;
+  position: absolute; top: 46px; right: 8px;
   border: 1px solid var(--ok); color: var(--ok);
   font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em;
   padding: 2px 6px; background: var(--ink-1);
 }
-.fav-mark { color: var(--accent-text); font-size: 12px; }
+.card-fav {
+  position: absolute; top: 8px; right: 8px;
+  width: 30px; height: 30px;
+  display: grid; place-items: center;
+  background: var(--ink-1); border: 1px solid var(--line);
+  color: var(--muted); font-size: 15px; line-height: 1;
+  cursor: pointer; padding: 0;
+}
+.card-fav:hover { color: var(--accent-text); border-color: var(--accent-text); }
+.card-fav.is-fav { color: var(--accent-text); border-color: var(--accent-text); }
 .empty-note { color: var(--muted); padding: 32px 0; }
 
 /* ---------- finished list ---------- */
