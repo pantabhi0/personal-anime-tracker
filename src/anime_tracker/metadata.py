@@ -1,0 +1,786 @@
+"""AniList metadata: client, cache/pins store, covers, matching, sync.
+
+AniList is the only metadata provider in v1. The client is throttled
+(>= 0.8s between calls by default) and never raises: any transport,
+HTTP, or GraphQL error returns ``None``/``{}``/``[]`` and sets
+``last_error``. A failed fetch therefore cannot overwrite a valid
+cached record — ``MetaStore`` records are only replaced on success.
+
+The store is keyed by an entry-key string supplied by the caller
+(routes pass ``tracking.entry_key(entry)``), keeping this module free
+of a tracking import. Transport, clock, sleep, and cover opener are
+injectable so tests stay hermetic (no network).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Callable
+
+from anime_tracker import state, titles
+
+ANILIST_URL = "https://graphql.anilist.co"
+DEFAULT_TIMEOUT = 10.0
+
+_ANILIST_ANIME_RE = re.compile(r"anilist\.co/anime/(\d+)", re.IGNORECASE)
+
+
+def anilist_id_from_url(value) -> int | None:
+    """Extract an AniList anime id from a URL, bare id, or numeric string.
+
+    Accepts ints (``21``), digit strings (``"21"``), and URLs containing
+    ``anilist.co/anime/<id>``. Booleans, empty input, non-AniList URLs,
+    and ids <= 0 yield ``None``.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        number = int(text)
+        return number if number > 0 else None
+    match = _ANILIST_ANIME_RE.search(text)
+    if match:
+        number = int(match.group(1))
+        return number if number > 0 else None
+    return None
+
+MATCH_THRESHOLD = 0.62
+TTL_AIRING = 6 * 3600
+TTL_FINISHED = 30 * 24 * 3600
+TTL_FAILURE = 3600  # documented retry-after-failure interval (not stored)
+
+_BULK_PAGE_SIZE = 50
+_SEARCH_PER_PAGE = 10
+
+_MEDIA_FIELDS = """
+      id
+      title { romaji english native }
+      synonyms
+      averageScore
+      seasonYear
+      startDate { year }
+      status
+      episodes
+      genres
+      description(asHtml: false)
+      coverImage { extraLarge large }
+      format
+      nextAiringEpisode { episode airingAt }
+"""
+
+BY_ID_QUERY = f"query ($id: Int) {{ Media(id: $id, type: ANIME) {{{_MEDIA_FIELDS}}} }}"
+# Each chunk is disjoint and <= 50 ids, so page 1 is the only page.
+BULK_QUERY = f"""query ($ids: [Int]) {{
+  Page(page: 1, perPage: 50) {{
+    media(id_in: $ids, type: ANIME) {{{_MEDIA_FIELDS}}}
+  }}
+}}"""
+SEARCH_QUERY = f"""query ($search: String, $perPage: Int) {{
+  Page(page: 1, perPage: $perPage) {{
+    media(search: $search, type: ANIME, sort: SEARCH_MATCH) {{{_MEDIA_FIELDS}}}
+  }}
+}}"""
+
+
+# ---------------------------------------------------------------------------
+# Safe coercions (one malformed node degrades to None/skipped, never raises)
+# ---------------------------------------------------------------------------
+
+
+def _safe_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_float(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_str_list(value) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(v) for v in value if v]
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _error_message(errors, fallback: str = "AniList error") -> str:
+    if isinstance(errors, (list, tuple)) and errors:
+        first = errors[0]
+        if isinstance(first, dict) and first.get("message"):
+            return str(first["message"])
+        if isinstance(first, str) and first:
+            return first
+    return fallback
+
+
+def _page_media(data) -> list:
+    media = _as_dict(_as_dict(data).get("Page")).get("media")
+    return media if isinstance(media, list) else []
+
+
+# ---------------------------------------------------------------------------
+# Data model
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AniListEntry:
+    anilist_id: int
+    title_romaji: str | None = None
+    title_english: str | None = None
+    title_native: str | None = None
+    synonyms: list[str] = field(default_factory=list)
+    score: float | None = None
+    year: int | None = None
+    status: str | None = None
+    total_episodes: int | None = None
+    next_airing_at: int | None = None
+    genres: list[str] = field(default_factory=list)
+    description: str | None = None
+    cover_url: str | None = None
+    format: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "anilist_id": self.anilist_id,
+            "title_romaji": self.title_romaji,
+            "title_english": self.title_english,
+            "title_native": self.title_native,
+            "synonyms": list(self.synonyms),
+            "score": self.score,
+            "year": self.year,
+            "status": self.status,
+            "total_episodes": self.total_episodes,
+            "next_airing_at": self.next_airing_at,
+            "genres": list(self.genres),
+            "description": self.description,
+            "cover_url": self.cover_url,
+            "format": self.format,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "AniListEntry | None":
+        if not isinstance(data, dict) or data.get("anilist_id") is None:
+            return None
+        anilist_id = _safe_int(data.get("anilist_id"))
+        if anilist_id is None:
+            return None
+        return cls(
+            anilist_id=anilist_id,
+            title_romaji=data.get("title_romaji"),
+            title_english=data.get("title_english"),
+            title_native=data.get("title_native"),
+            synonyms=_safe_str_list(data.get("synonyms")),
+            score=_safe_float(data.get("score")),
+            year=_safe_int(data.get("year")),
+            status=data.get("status"),
+            total_episodes=_safe_int(data.get("total_episodes")),
+            next_airing_at=_safe_int(data.get("next_airing_at")),
+            genres=_safe_str_list(data.get("genres")),
+            description=data.get("description"),
+            cover_url=data.get("cover_url"),
+            format=data.get("format"),
+        )
+
+
+def _entry_from_media(media) -> AniListEntry | None:
+    """Normalize one AniList Media node defensively (malformed -> None)."""
+    if not isinstance(media, dict):
+        return None
+    anilist_id = _safe_int(media.get("id"))
+    if anilist_id is None:
+        return None
+    title = _as_dict(media.get("title"))
+    cover = _as_dict(media.get("coverImage"))
+    next_airing = _as_dict(media.get("nextAiringEpisode"))
+    year = _safe_int(media.get("seasonYear"))
+    if year is None:
+        year = _safe_int(_as_dict(media.get("startDate")).get("year"))
+    return AniListEntry(
+        anilist_id=anilist_id,
+        title_romaji=title.get("romaji"),
+        title_english=title.get("english"),
+        title_native=title.get("native"),
+        synonyms=_safe_str_list(media.get("synonyms")),
+        score=_safe_float(media.get("averageScore")),
+        year=year,
+        status=media.get("status"),
+        total_episodes=_safe_int(media.get("episodes")),
+        next_airing_at=_safe_int(next_airing.get("airingAt")),
+        genres=_safe_str_list(media.get("genres")),
+        description=media.get("description"),
+        cover_url=cover.get("extraLarge") or cover.get("large"),
+        format=media.get("format"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Transport / client
+# ---------------------------------------------------------------------------
+
+
+def _default_transport(url: str, payload: dict, timeout: float) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "anime-tracker/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+class AniListClient:
+    """Throttled AniList GraphQL client. Never raises; see ``last_error``."""
+
+    def __init__(
+        self,
+        min_interval: float = 0.8,
+        transport: Callable[[str, dict, float], dict] | None = None,
+        *,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+        url: str = ANILIST_URL,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        self.min_interval = float(min_interval)
+        self._transport = transport or _default_transport
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._url = url
+        self._timeout = float(timeout)
+        self.last_error = ""
+        self._last_call_at: float | None = None
+        self._lock = threading.Lock()
+
+    # -- throttle ---------------------------------------------------------
+    def _throttle(self) -> None:
+        with self._lock:
+            now = self._clock()
+            if self._last_call_at is not None:
+                wait = self.min_interval - (now - self._last_call_at)
+                if wait > 0:
+                    self._sleep(wait)
+                    now = self._clock()
+            self._last_call_at = now
+
+    # -- raw call ---------------------------------------------------------
+    def _call(self, query: str, variables: dict) -> dict | None:
+        """Return the GraphQL ``data`` dict, or None (setting last_error)."""
+        self._throttle()
+        payload = {"query": query, "variables": variables}
+        try:
+            result = self._transport(self._url, payload, self._timeout)
+        except urllib.error.HTTPError as exc:
+            message = ""
+            try:
+                raw = exc.read()
+                parsed = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+                message = _error_message(_as_dict(parsed).get("errors"), "")
+            except Exception:
+                message = ""
+            code = getattr(exc, "code", None)
+            self.last_error = message or (f"AniList HTTP {code}" if code is not None else "AniList HTTP error")
+            return None
+        except Exception as exc:  # network errors, bad JSON, fake-transport errors
+            self.last_error = str(exc) or exc.__class__.__name__
+            return None
+        if not isinstance(result, dict):
+            self.last_error = "AniList error"
+            return None
+        data = result.get("data")
+        if data is None:
+            self.last_error = _error_message(result.get("errors"))
+            return None
+        self.last_error = ""
+        return data if isinstance(data, dict) else {}
+
+    # -- public API -------------------------------------------------------
+    def fetch_by_id(self, anilist_id: int) -> AniListEntry | None:
+        mid = _safe_int(anilist_id)
+        if mid is None:
+            self.last_error = "invalid AniList id"
+            return None
+        data = self._call(BY_ID_QUERY, {"id": mid})
+        if data is None:
+            return None
+        return _entry_from_media(data.get("Media"))
+
+    def fetch_bulk(self, ids: list[int]) -> dict[int, AniListEntry]:
+        out: dict[int, AniListEntry] = {}
+        unique = []
+        seen: set[int] = set()
+        for raw in ids or []:
+            mid = _safe_int(raw)
+            if mid is None or mid in seen:
+                continue
+            seen.add(mid)
+            unique.append(mid)
+        for start in range(0, len(unique), _BULK_PAGE_SIZE):
+            chunk = unique[start:start + _BULK_PAGE_SIZE]
+            # Disjoint <=50-id chunk: page 1 holds the whole filtered result.
+            data = self._call(BULK_QUERY, {"ids": chunk, "page": 1})
+            if data is None:
+                continue
+            for node in _page_media(data):
+                entry = _entry_from_media(node)
+                if entry is not None:
+                    out[entry.anilist_id] = entry
+        return out
+
+    def search(self, query: str) -> list[AniListEntry]:
+        data = self._call(SEARCH_QUERY, {"search": query, "perPage": _SEARCH_PER_PAGE})
+        if data is None:
+            return []
+        results = []
+        for node in _page_media(data):
+            entry = _entry_from_media(node)
+            if entry is not None:
+                results.append(entry)
+        return results
+
+
+# ---------------------------------------------------------------------------
+# Matching
+# ---------------------------------------------------------------------------
+
+
+def _candidate_titles(candidate: AniListEntry) -> list[str]:
+    titles_list = [
+        candidate.title_romaji,
+        candidate.title_english,
+        candidate.title_native,
+        *(candidate.synonyms or []),
+    ]
+    return [t for t in titles_list if t]
+
+
+def _title_score(query_norm: str, candidate_norm: str) -> float:
+    if not query_norm or not candidate_norm:
+        return 0.0
+    # Pure ratio, no startswith floor: "Bleach" must not accept
+    # "Bleach: Thousand-Year Blood War" merely for sharing a prefix.
+    return SequenceMatcher(None, query_norm, candidate_norm).ratio()
+
+
+def _candidate_season(candidate: AniListEntry) -> int | None:
+    for title in (candidate.title_romaji, candidate.title_english, candidate.title_native):
+        season = titles.season_of_title(title)
+        if season is not None:
+            return season
+    return None
+
+
+def _entry_season(entry) -> int | None:
+    """Folder-entry season; trailing roman/digit fallback covers names
+    like ``Mushoku Tensei II`` that clean_title keeps intact."""
+    folder_name = getattr(entry, "name", None) or Path(entry.path).name
+    _cleaned, season = titles.clean_title(folder_name)
+    if season is not None:
+        return season
+    return titles.season_of_title(folder_name)
+
+
+def pick_best_match(entry, candidates: list[AniListEntry]) -> AniListEntry | None:
+    """Best candidate for *entry* at/above ``MATCH_THRESHOLD``, else None.
+
+    Scores normalized candidate titles against ``title_candidates(entry)``.
+    Season agreement is heavily weighted: a known season mismatch is
+    penalized so a season-less first-season entry cannot beat the exact
+    season entry, and a lone wrong-season candidate stays unmatched.
+    """
+    if not candidates:
+        return None
+    entry_season = _entry_season(entry)
+    queries = titles.title_candidates(entry)
+    query_norms = [titles.normalize_title(q) for q in queries]
+    query_norms = [q for q in query_norms if q]
+    if not query_norms:
+        return None
+
+    best: AniListEntry | None = None
+    best_score = 0.0
+    for candidate in candidates:
+        score = 0.0
+        best_pair: tuple[str, str] | None = None  # (query_norm, cand_norm)
+        for cand_title in _candidate_titles(candidate):
+            cand_norm = titles.normalize_title(cand_title)
+            if not cand_norm:
+                continue
+            for query_norm in query_norms:
+                pair_score = _title_score(query_norm, cand_norm)
+                if pair_score > score:
+                    score = pair_score
+                    best_pair = (query_norm, cand_norm)
+        if score == 0.0 or best_pair is None:
+            continue
+        cand_season = _candidate_season(candidate)
+        if entry_season is not None and cand_season is not None:
+            if cand_season == entry_season:
+                score += 0.15
+            else:
+                score *= 0.5
+        elif entry_season is not None and cand_season is None:
+            # Entry wants a later season; this candidate looks like season 1.
+            score *= 0.5 if entry_season > 1 else 1.0
+        elif entry_season is None and cand_season is not None and cand_season > 1:
+            # Season-less folder must not accept a distinctly later-season
+            # title (e.g. folder "Show" vs candidate "Show II").
+            score *= 0.5
+        # A candidate title much longer than every query is a different
+        # (subtitled/sequel) work sharing a prefix, e.g. folder "Bleach"
+        # vs "Bleach Thousand-Year Blood War", "Naruto" vs
+        # "Naruto Shippuden": heavily penalize unless a season agreement
+        # above already explained the extra length.
+        if not (entry_season is not None and cand_season == entry_season):
+            query_norm, cand_norm = best_pair
+            # Length ratio vs the *best-scoring* query (which may be a
+            # season-suffixed variant); >1.5x means extra words beyond a
+            # modest season suffix.
+            if len(query_norm) and len(cand_norm) / len(query_norm) > 1.5:
+                score *= 0.5
+        if score > best_score:
+            best = candidate
+            best_score = score
+    if best is None or best_score < MATCH_THRESHOLD:
+        return None
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Covers
+# ---------------------------------------------------------------------------
+
+
+def cover_path(covers_dir: Path, anilist_id: int | None) -> Path | None:
+    """Existing local cover for *anilist_id*, else None."""
+    if anilist_id is None:
+        return None
+    try:
+        path = Path(covers_dir) / f"{int(anilist_id)}.jpg"
+    except (TypeError, ValueError):
+        return None
+    try:
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    except OSError:
+        return None
+    return None
+
+
+def _default_opener(url: str, timeout: float = 10.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "anime-tracker/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(4 * 1024 * 1024 + 1)
+
+
+# ---------------------------------------------------------------------------
+# Store
+# ---------------------------------------------------------------------------
+
+
+class MetaStore:
+    """JSON cache keyed by entry-key string.
+
+    Record shape: ``{"pinned_id": int|None, "meta": dict|None,
+    "fetched_at": float}``. Writes go through
+    ``state.atomic_write_json``; failures during sync never mutate it.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        covers_dir: Path,
+        *,
+        opener: Callable[..., bytes] | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self.covers_dir = Path(covers_dir)
+        self._opener = opener or _default_opener
+        self._lock = threading.Lock()
+
+    # -- raw record access ------------------------------------------------
+    def _load(self) -> dict:
+        try:
+            data = state.read_json(self.path, {})
+        except Exception:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save(self, data: dict) -> None:
+        state.atomic_write_json(self.path, data)
+
+    def get(self, key: str) -> dict | None:
+        with self._lock:
+            record = self._load().get(str(key))
+        return record if isinstance(record, dict) else None
+
+    def put(self, key: str, record: dict) -> None:
+        with self._lock:
+            data = self._load()
+            data[str(key)] = record
+            self._save(data)
+
+    # -- pins -------------------------------------------------------------
+    def pinned_id(self, key: str) -> int | None:
+        record = self.get(key)
+        if not record:
+            return None
+        # A corrupt (non-numeric) stored pin degrades to "unpinned".
+        return _safe_int(record.get("pinned_id"))
+
+    def set_pin(self, key: str, anilist_id: int, entry: AniListEntry, *, now: float | None = None) -> None:
+        with self._lock:
+            data = self._load()
+            data[str(key)] = {
+                "pinned_id": int(anilist_id),
+                "meta": entry.to_dict() if entry is not None else None,
+                "fetched_at": float(now if now is not None else time.time()),
+            }
+            self._save(data)
+
+    def clear_pin(self, key: str) -> None:
+        record = self.get(key)
+        if record is None:
+            return
+        record = dict(record)
+        record["pinned_id"] = None
+        self.put(key, record)
+
+    # -- freshness --------------------------------------------------------
+    def is_fresh(self, record: dict | None, now: float | None = None) -> bool:
+        """Air-ing 6h / finished 30d; missing genres or cover → stale."""
+        if not isinstance(record, dict):
+            return False
+        meta = AniListEntry.from_dict(record.get("meta"))
+        if meta is None:
+            return False
+        if not meta.genres or not meta.cover_url:
+            return False
+        if cover_path(self.covers_dir, meta.anilist_id) is None:
+            return False
+        if now is None:
+            now = time.time()
+        try:
+            age = float(now) - float(record.get("fetched_at") or 0)
+        except (TypeError, ValueError):
+            return False
+        if meta.status in ("RELEASING", "NOT_YET_RELEASED"):
+            return age < TTL_AIRING
+        return age < TTL_FINISHED
+
+    # -- covers -----------------------------------------------------------
+    def ensure_cover(self, entry_meta: AniListEntry) -> bool:
+        """Download ``cover_url`` to ``covers_dir/<id>.jpg`` (temp+rename).
+
+        No-op (True) when a non-empty cover already exists. False on any
+        failure or when there is nothing to download.
+        """
+        if entry_meta is None or not getattr(entry_meta, "cover_url", None):
+            return False
+        existing = cover_path(self.covers_dir, entry_meta.anilist_id)
+        if existing is not None:
+            return True
+        try:
+            data = self._opener(entry_meta.cover_url, timeout=10.0)
+        except TypeError:
+            # Injected openers may accept only the URL.
+            try:
+                data = self._opener(entry_meta.cover_url)  # type: ignore[call-arg]
+            except Exception:
+                return False
+        except Exception:
+            return False
+        if not data or len(data) > 4 * 1024 * 1024:
+            return False
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        tmp_name = None
+        try:
+            self.covers_dir.mkdir(parents=True, exist_ok=True)
+            dest = self.covers_dir / f"{int(entry_meta.anilist_id)}.jpg"
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.covers_dir), prefix=f".{dest.name}.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp_name, dest)
+        except OSError:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            return False
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Sync
+# ---------------------------------------------------------------------------
+
+
+def _cached_entry(store: MetaStore, key: str) -> AniListEntry | None:
+    record = store.get(key)
+    if not record:
+        return None
+    return AniListEntry.from_dict(record.get("meta"))
+
+
+def _store_entry(store: MetaStore, key: str, entry: AniListEntry, now: float, pinned_id: int | None) -> None:
+    store.put(key, {
+        "pinned_id": pinned_id,
+        "meta": entry.to_dict(),
+        "fetched_at": float(now),
+    })
+
+
+def sync_entry(
+    client: AniListClient,
+    store: MetaStore,
+    entry,
+    *,
+    key: str,
+    force: bool = False,
+    now: float | None = None,
+) -> AniListEntry | None:
+    """Refresh one entry's metadata.
+
+    Pinned → fetch by id (never fuzzy fallback). Unpinned → search the
+    title candidates and pick the best match. On success the record is
+    stored and the cover ensured. On failure the existing cached meta
+    (if any) is returned and the store is left untouched.
+    """
+    if now is None:
+        now = time.time()
+    record = store.get(key)
+    if not force and store.is_fresh(record, now):
+        return AniListEntry.from_dict(record.get("meta")) if record else None
+
+    pinned = store.pinned_id(key)
+    fetched: AniListEntry | None = None
+    if pinned is not None:
+        fetched = client.fetch_by_id(pinned)
+    else:
+        seen_queries: set[str] = set()
+        candidates: list[AniListEntry] = []
+        for query in titles.title_candidates(entry):
+            norm = titles.normalize_title(query)
+            if norm in seen_queries:
+                continue
+            seen_queries.add(norm)
+            results = client.search(query)
+            if results:
+                candidates.extend(results)
+                picked = pick_best_match(entry, candidates)
+                if picked is not None:
+                    # Don't lock in an early prefix hit while the entry
+                    # wants a specific season the pick doesn't show:
+                    # later season-variant queries may surface it.
+                    entry_season = _entry_season(entry)
+                    if entry_season is not None and _candidate_season(picked) != entry_season:
+                        continue
+                    fetched = picked
+                    break
+        if fetched is None and candidates:
+            fetched = pick_best_match(entry, candidates)
+
+    if fetched is None:
+        return _cached_entry(store, key)
+
+    _store_entry(store, key, fetched, now, pinned)
+    store.ensure_cover(fetched)
+    return fetched
+
+
+def sync_all(
+    client: AniListClient,
+    store: MetaStore,
+    entries_with_keys,
+    *,
+    force: bool = False,
+    now: float | None = None,
+) -> dict:
+    """Bulk-refresh known ids, sync the rest individually.
+
+    ``entries_with_keys`` is an iterable of ``(entry, key)`` pairs.
+    Returns ``{"done": n, "total": m}`` progress. Runs synchronously in
+    the calling thread; a failed bulk fetch degrades to per-entry
+    ``sync_entry`` (which itself never overwrites on failure).
+    """
+    if now is None:
+        now = time.time()
+    pairs = list(entries_with_keys or [])
+    total = len(pairs)
+
+    known_ids: list[int] = []
+    for _entry, key in pairs:
+        record = store.get(key)
+        if force or not store.is_fresh(record, now):
+            mid = store.pinned_id(key)
+            if mid is None and record and isinstance(record.get("meta"), dict):
+                mid = record["meta"].get("anilist_id")
+            if mid is not None:
+                try:
+                    known_ids.append(int(mid))
+                except (TypeError, ValueError):
+                    pass
+
+    bulk: dict[int, AniListEntry] = {}
+    if known_ids:
+        try:
+            bulk = client.fetch_bulk(known_ids)
+        except Exception:
+            bulk = {}
+
+    done = 0
+    for entry, key in pairs:
+        record = store.get(key)
+        if not force and store.is_fresh(record, now):
+            done += 1
+            continue
+        mid = store.pinned_id(key)
+        if mid is None and record and isinstance(record.get("meta"), dict):
+            mid = _safe_int(record["meta"].get("anilist_id"))
+        fresh = bulk.get(mid) if mid is not None else None
+        if fresh is not None:
+            _store_entry(store, key, fresh, now, store.pinned_id(key))
+            store.ensure_cover(fresh)
+            done += 1
+            continue
+        # Unknown id, or bulk missed it: individual sync (pinned entries
+        # retry by id; never overwrites cached data on failure).
+        sync_entry(client, store, entry, key=key, force=True, now=now)
+        done += 1
+    return {"done": done, "total": total}

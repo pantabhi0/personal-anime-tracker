@@ -1,0 +1,9 @@
+.old/
+.venv/
+__pycache__/
+.pytest_cache/
+dist/
+.superpowers/
+CLAUDE.md
+docs/future-ideas.md
+docs/superpowers/

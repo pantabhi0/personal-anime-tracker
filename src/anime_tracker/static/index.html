@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anime Tracker</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand"><img class="brand-icon" src="/static/favicon.svg" alt="" width="22" height="22">Anime&nbsp;Tracker</div>
+    <input id="search" type="search" placeholder="Search titles…  ( / )" autocomplete="off" aria-label="Search titles">
+    <div class="top-actions">
+      <button id="name-mode-btn" type="button" title="Cycle display-name mode">Titles: folder</button>
+      <button id="refresh-btn" type="button" title="Refresh metadata for the whole library">Refresh meta</button>
+      <button id="livechart-btn" type="button" title="Open the LiveChart schedule">LiveChart</button>
+      <button id="settings-btn" type="button">Settings</button>
+    </div>
+  </header>
+
+  <nav id="tabs" aria-label="Library filters">
+    <button type="button" data-tab="all" class="active">All <span class="count" id="count-all"></span></button>
+    <button type="button" data-tab="ongoing">Ongoing <span class="count" id="count-ongoing"></span></button>
+    <button type="button" data-tab="completed">Completed <span class="count" id="count-completed"></span></button>
+    <button type="button" data-tab="favorites">Favorites <span class="count" id="count-favorites"></span></button>
+    <button type="button" data-tab="finished">Finished <span class="count" id="count-finished"></span></button>
+    <span class="tab-spacer"></span>
+    <label class="sort-label">Sort
+      <select id="sort-select" aria-label="Sort library">
+        <option value="title">Title</option>
+        <option value="score">Score</option>
+        <option value="year">Year</option>
+        <option value="airing">Airing</option>
+        <option value="last-watched">Last watched</option>
+        <option value="most-behind">Most behind</option>
+      </select>
+    </label>
+    <button id="sort-dir-btn" type="button" title="Toggle sort direction">Asc</button>
+  </nav>
+
+  <main>
+    <!-- First-run setup wizard (shown when no roots are registered) -->
+    <section id="setup" hidden>
+      <div class="setup-inner">
+        <h1>Add your library folders</h1>
+        <p class="muted">Point Anime Tracker at the folders that hold your shows.
+          Add as many as you like — completed series and currently-airing
+          series are kept apart. Progress is stored as a small marker file
+          inside each show folder; nothing else on disk is touched.</p>
+        <div id="setup-roots" class="added-roots"></div>
+        <div id="setup-picker"></div>
+        <div class="setup-actions">
+          <span id="setup-error" class="error-text" role="alert"></span>
+          <button id="setup-finish" type="button" class="primary" disabled>Finish</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Library grid / finished list -->
+    <section id="library">
+      <div id="grid" class="grid" role="listbox" aria-label="Shows"></div>
+      <div id="finished-list" hidden></div>
+      <p id="library-empty" class="empty-note" hidden></p>
+    </section>
+
+    <!-- Detail view -->
+    <section id="detail" hidden>
+      <button id="detail-back" type="button" class="back-btn">&larr; Library</button>
+      <div id="detail-body"></div>
+    </section>
+  </main>
+
+  <!-- Settings dialog -->
+  <div id="settings-dialog" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="dialog-head">
+        <h2 id="settings-title">Settings</h2>
+        <button type="button" class="close-btn" data-close>&times;</button>
+      </div>
+      <div id="settings-body" class="dialog-body"></div>
+    </div>
+  </div>
+
+  <!-- Move dialog -->
+  <div id="move-dialog" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="move-title">
+      <div class="dialog-head">
+        <h2 id="move-title">Move entry</h2>
+        <button type="button" class="close-btn" data-close>&times;</button>
+      </div>
+      <div id="move-body" class="dialog-body"></div>
+    </div>
+  </div>
+
+  <!-- Pin dialog -->
+  <div id="pin-dialog" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pin-title">
+      <div class="dialog-head">
+        <h2 id="pin-title">Pin to AniList entry</h2>
+        <button type="button" class="close-btn" data-close>&times;</button>
+      </div>
+      <div id="pin-body" class="dialog-body"></div>
+    </div>
+  </div>
+
+  <!-- Add-finished-by-URL dialog -->
+  <div id="finish-add-dialog" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="finish-add-title">
+      <div class="dialog-head">
+        <h2 id="finish-add-title">Add finished show by AniList URL</h2>
+        <button type="button" class="close-btn" data-close>&times;</button>
+      </div>
+      <div id="finish-add-body" class="dialog-body"></div>
+    </div>
+  </div>
+
+  <footer id="statusbar">
+    <span id="stats-line" class="stats-line"></span>
+    <span id="toast" class="toast" role="status"></span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

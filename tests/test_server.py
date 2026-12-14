@@ -1,0 +1,1078 @@
+"""Flask API tests: hermetic (tmp dirs, fake AniList client, stub launcher)."""
+
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from anime_tracker import app as app_module
+from anime_tracker import metadata, tracking
+from anime_tracker.library import Entry, PlayableItem
+from anime_tracker.settings import Root, Settings
+
+EP1 = "Show A - 01.mkv"
+EP2 = "Show A - 02.mkv"
+
+
+class FakeClient:
+    """Stand-in for AniListClient: canned entries, records calls."""
+
+    def __init__(self, by_id=None, search_results=None):
+        self.by_id = dict(by_id or {})
+        self.search_results = list(search_results or [])
+        self.by_id_calls: list[int] = []
+        self.search_calls: list[str] = []
+        self.bulk_calls: list[list[int]] = []
+        self.last_error = ""
+
+    def fetch_by_id(self, anilist_id):
+        self.by_id_calls.append(anilist_id)
+        return self.by_id.get(anilist_id)
+
+    def search(self, query):
+        self.search_calls.append(query)
+        return list(self.search_results)
+
+    def fetch_bulk(self, ids):
+        self.bulk_calls.append(list(ids))
+        return {i: self.by_id[i] for i in ids if i in self.by_id}
+
+
+class RecordingLauncher:
+    """Launcher stub: records argv lists, pretends to launch."""
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        return list(argv)
+
+
+def meta(anilist_id=1, *, status="FINISHED", total=2, romaji="Show A"):
+    return metadata.AniListEntry(
+        anilist_id=anilist_id,
+        title_romaji=romaji,
+        title_english="Show A EN",
+        title_native="Show A Native",
+        score=82.0,
+        year=2024,
+        status=status,
+        total_episodes=total,
+        genres=["Action"],
+        cover_url=None,  # hermetic: ensure_cover must not touch the network
+        format="TV",
+    )
+
+
+@pytest.fixture()
+def launcher():
+    return RecordingLauncher()
+
+
+@pytest.fixture()
+def client(app_dirs, launcher):
+    fake = FakeClient(by_id={1: meta()}, search_results=[meta(), meta(2, romaji="Show A 2")])
+    app = app_module.create_app(client=fake, launcher=launcher)
+    app.config["TESTING"] = True
+    return app.test_client(), fake
+
+
+@pytest.fixture()
+def completed_root(tmp_path, make_files):
+    root = tmp_path / "Completed"
+    make_files(root, f"Show A/{EP1}", f"Show A/{EP2}")
+    return root
+
+
+@pytest.fixture()
+def library_client(client, completed_root):
+    """Client with the completed root registered and Show A discovered."""
+    http, fake = client
+    resp = http.post("/api/roots", json={"path": str(completed_root), "kind": "completed"})
+    assert resp.status_code == 200, resp.get_json()
+    resp = http.get("/api/library")
+    assert resp.status_code == 200
+    entries = resp.get_json()["entries"]
+    assert len(entries) == 1
+    return http, fake, entries[0]["key"]
+
+
+def _services(http_client):
+    return http_client.application.extensions["tracker"]
+
+
+# ---------------------------------------------------------------------------
+# health / static / empty library
+# ---------------------------------------------------------------------------
+
+
+def test_health(client):
+    http, _fake = client
+    resp = http.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["ok"] is True
+    assert body["version"]
+
+
+def test_index_placeholder_served(client):
+    http, _fake = client
+    resp = http.get("/")
+    assert resp.status_code == 200
+    assert b"Anime Tracker" in resp.data
+
+
+def test_static_index_mount_points(client):
+    http, _fake = client
+    resp = http.get("/")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/html"
+    for mount_id in ("library", "detail", "setup"):
+        assert f'id="{mount_id}"' in resp.get_data(as_text=True)
+
+
+def test_static_app_js_served_with_mount_ids(client):
+    http, _fake = client
+    resp = http.get("/static/app.js")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    for mount_id in ("#library", "#detail", "#setup"):
+        assert mount_id in body
+
+
+def test_static_style_css_served_with_mount_ids(client):
+    http, _fake = client
+    resp = http.get("/static/style.css")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    for mount_id in ("#library", "#detail", "#setup"):
+        assert mount_id in body
+
+
+def test_static_fonts_served(client):
+    http, _fake = client
+    resp = http.get("/static/fonts/ibm-plex-sans-latin.woff2")
+    assert resp.status_code == 200
+    assert len(resp.data) > 0
+
+
+def test_library_empty_before_roots(client):
+    http, _fake = client
+    resp = http.get("/api/library")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["entries"] == []
+    assert body["roots"] == []
+    assert body["finished"] == []
+
+
+def test_version_fingerprint(client):
+    http, _fake = client
+    body = http.get("/api/version").get_json()
+    assert body["version"]
+    assert http.get("/api/version").get_json()["version"] == body["version"]
+
+
+# ---------------------------------------------------------------------------
+# root registration + library view
+# ---------------------------------------------------------------------------
+
+
+def test_root_registration_then_library_entries(library_client, completed_root):
+    http, _fake, key = library_client
+    body = http.get("/api/library").get_json()
+    assert body["roots"] == [{"path": str(completed_root), "kind": "completed"}]
+    entry = body["entries"][0]
+    assert entry["key"] == key
+    assert entry["name"] == "Show A"
+    assert entry["root_kind"] == "completed"
+    assert entry["root_path"] == str(completed_root)
+    assert entry["title"] == "Show A"  # folder name_mode default
+    assert entry["available"] == 2
+    assert entry["watched"] == 0
+    assert entry["next_on_disk"] == 1
+    assert entry["favorite"] is False
+    assert entry["finished"] is False
+
+
+def test_root_overlap_rejected_400(client, completed_root, tmp_path):
+    http, _fake = client
+    assert http.post(
+        "/api/roots", json={"path": str(completed_root), "kind": "completed"}
+    ).status_code == 200
+    nested = completed_root / "Show A"
+    resp = http.post("/api/roots", json={"path": str(nested), "kind": "ongoing"})
+    assert resp.status_code == 400
+    assert "overlap" in resp.get_json()["error"].lower()
+
+
+def test_root_bad_kind_type_is_400_not_500(client, completed_root):
+    http, _fake = client
+    # Unhashable kind must be a clean 400 (picker raises TypeError).
+    resp = http.post("/api/roots", json={"path": str(completed_root), "kind": ["x"]})
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]
+
+
+def test_root_missing_path_400(client, tmp_path):
+    http, _fake = client
+    resp = http.post("/api/roots", json={"path": str(tmp_path / "nope"), "kind": "completed"})
+    assert resp.status_code == 400
+
+
+def test_root_remove(client, library_client):
+    http, _fake, _key = library_client
+    roots = http.get("/api/library").get_json()["roots"]
+    resp = http.post("/api/roots/remove", json={"path": roots[0]["path"]})
+    assert resp.status_code == 200
+    body = http.get("/api/library").get_json()
+    assert body["roots"] == []
+    assert body["entries"] == []
+
+
+def test_bdmv_entry_in_library(client, tmp_path, make_bdmv):
+    http, _fake = client
+    root = tmp_path / "Discs"
+    disc = root / "Movie Disc"
+    make_bdmv(disc)
+    assert http.post(
+        "/api/roots", json={"path": str(root), "kind": "completed"}
+    ).status_code == 200
+    entries = http.get("/api/library").get_json()["entries"]
+    assert len(entries) == 1
+    assert entries[0]["available"] == 1
+    show = http.get("/api/show", query_string={"key": entries[0]["key"]}).get_json()
+    assert show["items"][0]["kind"] == "disc"
+
+
+# ---------------------------------------------------------------------------
+# show detail
+# ---------------------------------------------------------------------------
+
+
+def test_show_unknown_key_404(client):
+    http, _fake = client
+    resp = http.get("/api/show", query_string={"key": "/no/such/entry"})
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]
+
+
+def test_show_items_no_absolute_paths(library_client, completed_root):
+    http, _fake, key = library_client
+    show = http.get("/api/show", query_string={"key": key}).get_json()
+    assert [i["index"] for i in show["items"]] == [0, 1]
+    assert show["items"][0]["kind"] == "file"
+    assert show["items"][0]["label"] == EP1
+    assert show["items"][0]["episode"] == 1
+    assert show["items"][0]["group"] == "."
+    assert str(completed_root) not in repr(show["items"])
+
+
+# ---------------------------------------------------------------------------
+# watched / undo / auto-finish
+# ---------------------------------------------------------------------------
+
+
+def pin_show_a(http, fake, key):
+    resp = http.post("/api/pin", json={"key": key, "anilist_id": 1})
+    assert resp.status_code == 200, resp.get_json()
+    fake.by_id_calls.clear()
+
+
+def test_watched_writes_marker_and_auto_finishes(library_client, completed_root):
+    http, fake, key = library_client
+    pin_show_a(http, fake, key)
+    resp = http.post("/api/watched", json={"key": key, "count": 2})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["watched"] == 2
+    assert body["auto_finished"] is True
+    assert (completed_root / "Show A" / "2.txt").is_file()
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["finished"] is True
+    assert entry["finished_at"] is not None
+
+
+def test_watched_no_autofinish_when_total_mismatches_disk(library_client):
+    # Meta total (3) != on-disk items (2): the T3 guard must not fire.
+    http, fake, key = library_client
+    fake.by_id[1] = meta(total=3)
+    pin_show_a(http, fake, key)
+    body = http.post("/api/watched", json={"key": key, "count": 3}).get_json()
+    assert body["watched"] == 3
+    assert body["auto_finished"] is False
+    assert http.get("/api/library").get_json()["entries"][0]["finished"] is False
+
+
+def test_watched_unknown_key_404(client):
+    http, _fake = client
+    resp = http.post("/api/watched", json={"key": "/nope", "count": 1})
+    assert resp.status_code == 404
+
+
+def test_undo_roundtrip_and_409_when_nothing(library_client):
+    http, _fake, key = library_client
+    assert http.post("/api/watched", json={"key": key, "count": 2}).status_code == 200
+    body = http.post("/api/undo", json={"key": key}).get_json()
+    assert body["watched"] == 0
+    assert http.post("/api/undo", json={"key": key}).status_code == 409
+
+
+def test_fav_toggle(library_client):
+    http, _fake, key = library_client
+    assert http.post("/api/fav", json={"key": key}).get_json() == {"favorite": True}
+    assert http.get("/api/library").get_json()["entries"][0]["favorite"] is True
+    assert http.post("/api/fav", json={"key": key}).get_json() == {"favorite": False}
+
+
+def test_finish_mark_unmark_clean_finished_view(library_client):
+    http, _fake, key = library_client
+    pin_show_a(http, _fake, key)
+    http.post("/api/watched", json={"key": key, "count": 1})
+    body = http.post("/api/finish", json={"key": key, "finished": True}).get_json()
+    assert body["finished"] is True
+    assert body["total"] == 2
+    # Unfinish: total must read null in the finished view, not a stale 2.
+    body = http.post("/api/finish", json={"key": key, "finished": False}).get_json()
+    assert body["finished"] is False
+    assert body["total"] is None
+    finished = http.get("/api/library").get_json()["finished"]
+    assert [f for f in finished if f["key"] == key] == []
+
+
+def test_history_and_stats(library_client):
+    http, _fake, key = library_client
+    http.post("/api/watched", json={"key": key, "count": 2})
+    hist = http.get("/api/history", query_string={"key": key}).get_json()
+    records = hist["entries"] if isinstance(hist, dict) else hist
+    assert records and records[0]["to"] == 2
+    stats = http.get("/api/stats").get_json()
+    assert stats["episodes_this_week"] == 2
+
+
+def test_name_mode_changes_display_title(library_client):
+    http, fake, key = library_client
+    pin_show_a(http, fake, key)
+    body = http.post("/api/name-mode", json={"mode": "english"}).get_json()
+    assert body["name_mode"] == "english"
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["title"] == "Show A EN"
+    assert entry["title_english"] == "Show A EN"
+    assert entry["title_romaji"] == "Show A"
+    assert entry["score"] == 82.0
+    assert entry["year"] == 2024
+    assert entry["status"] == "FINISHED"
+    assert entry["total"] == 2
+    assert entry["genres"] == ["Action"]
+
+
+def test_name_mode_bad_value_400(client):
+    http, _fake = client
+    assert http.post("/api/name-mode", json={"mode": "bogus"}).status_code == 400
+    assert http.post("/api/name-mode", json={"mode": ["english"]}).status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# finish-add (manual, folderless)
+# ---------------------------------------------------------------------------
+
+
+def test_finish_add_by_url_then_duplicate_409(library_client):
+    http, fake, _key = library_client
+    resp = http.post("/api/finish-add", json={"url_or_id": "https://anilist.co/anime/1/Some-Show"})
+    assert resp.status_code == 200, resp.get_json()
+    body = resp.get_json()
+    assert body["key"] == "manual:1"
+    finished = http.get("/api/library").get_json()["finished"]
+    assert any(f["key"] == "manual:1" and f["finished"] for f in finished)
+    dup = http.post("/api/finish-add", json={"url_or_id": 1})
+    assert dup.status_code == 409
+
+
+def test_finish_add_bad_url_400(library_client):
+    http, _fake, _key = library_client
+    assert http.post(
+        "/api/finish-add", json={"url_or_id": "https://example.com/x"}
+    ).status_code == 400
+
+
+def test_finish_add_fetch_failure_502(client, library_client):
+    http, _fake, _key = library_client
+    # id 99 is unknown to the fake client -> fetch returns None.
+    resp = http.post("/api/finish-add", json={"url_or_id": 99})
+    assert resp.status_code == 502
+
+
+def test_anilist_id_from_url_helper():
+    assert metadata.anilist_id_from_url("https://anilist.co/anime/21/Cowboy-Bebop") == 21
+    assert metadata.anilist_id_from_url("anilist.co/anime/5?x=1") == 5
+    assert metadata.anilist_id_from_url("21") == 21
+    assert metadata.anilist_id_from_url(21) == 21
+    assert metadata.anilist_id_from_url("https://example.com/anime/21") is None
+    assert metadata.anilist_id_from_url("") is None
+    assert metadata.anilist_id_from_url(None) is None
+    assert metadata.anilist_id_from_url(0) is None
+    assert metadata.anilist_id_from_url(True) is None
+
+
+# ---------------------------------------------------------------------------
+# search / pin / unpin / refresh
+# ---------------------------------------------------------------------------
+
+
+def test_search_shape(client):
+    http, _fake = client
+    body = http.get("/api/search", query_string={"q": "Show A"}).get_json()
+    results = body["results"] if isinstance(body, dict) else body
+    assert results[0]["anilist_id"] == 1
+    assert set(results[0]) == {
+        "anilist_id", "title_romaji", "title_english", "title_native",
+        "year", "score", "cover_url",
+    }
+
+
+def test_pin_unpin_roundtrip(library_client):
+    http, fake, key = library_client
+    pin_show_a(http, fake, key)
+    services = _services(http)
+    assert services.meta_store.pinned_id(key) == 1
+    assert http.post("/api/unpin", json={"key": key}).status_code == 200
+    assert services.meta_store.pinned_id(key) is None
+
+
+def test_pin_bad_id_400(library_client):
+    http, _fake, key = library_client
+    assert http.post("/api/pin", json={"key": key, "anilist_id": "x"}).status_code == 400
+    assert http.post("/api/pin", json={"key": key, "anilist_id": 99}).status_code == 502
+
+
+def test_refresh_one_populates_meta(library_client):
+    http, fake, key = library_client
+    resp = http.post("/api/refresh-one", json={"key": key})
+    assert resp.status_code == 200
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["total"] == 2
+    assert entry["status"] == "FINISHED"
+
+
+def test_refresh_background_and_sync_status(library_client):
+    http, _fake, _key = library_client
+    resp = http.post("/api/refresh", json={})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert body["syncing"] is True
+    deadline = time.time() + 10
+    status = {}
+    while time.time() < deadline:
+        status = http.get("/api/sync").get_json()
+        if not status["syncing"]:
+            break
+        time.sleep(0.05)
+    assert status["syncing"] is False
+    # done counts entries processed, not fetched (T4 ruling).
+    assert status["done"] == 1
+    assert status["total"] == 1
+    assert "fetched" not in status
+
+
+# ---------------------------------------------------------------------------
+# play / open-folder / open-url
+# ---------------------------------------------------------------------------
+
+
+def test_play_episode_file_via_stub_launcher(library_client, launcher, completed_root):
+    http, _fake, key = library_client
+    # Custom player so argv building needs no system player.
+    services = _services(http)
+    services.settings.player_preset = "custom"
+    services.settings.player_custom_path = "/fake/player/player bin"
+    resp = http.post("/api/play", json={"key": key, "item_index": 0})
+    assert resp.status_code == 200, resp.get_json()
+    assert launcher.calls == [
+        ["/fake/player/player bin", str(completed_root / "Show A" / EP1)]
+    ]
+
+
+def test_play_disc_folder_for_bdmv(client, launcher, tmp_path, make_bdmv):
+    http, _fake = client
+    root = tmp_path / "Discs"
+    disc = root / "Movie Disc"
+    make_bdmv(disc)
+    http.post("/api/roots", json={"path": str(root), "kind": "completed"})
+    key = http.get("/api/library").get_json()["entries"][0]["key"]
+    services = _services(http)
+    services.settings.player_preset = "custom"
+    services.settings.player_custom_path = "/fake/player"
+    resp = http.post("/api/play", json={"key": key, "item_index": 0})
+    assert resp.status_code == 200
+    assert launcher.calls == [["/fake/player", str(disc)]]
+
+
+def test_play_bad_index_404(library_client):
+    http, _fake, key = library_client
+    assert http.post("/api/play", json={"key": key, "item_index": 99}).status_code == 404
+
+
+def test_open_folder_entry_and_item(client, library_client, launcher, completed_root):
+    http, _fake, key = library_client
+    services = _services(http)
+    services.settings.file_manager_preset = "custom"
+    services.settings.file_manager_custom_path = "/fake/fm"
+    resp = http.post("/api/open-folder", json={"key": key})
+    assert resp.status_code == 200
+    assert launcher.calls[-1] == ["/fake/fm", str(completed_root / "Show A")]
+    resp = http.post("/api/open-folder", json={"key": key, "item_index": 1})
+    assert resp.status_code == 200
+    # Non-Explorer presets open the entry folder even with an index.
+    assert launcher.calls[-1] == ["/fake/fm", str(completed_root / "Show A")]
+
+
+def test_open_url_bases(client, library_client):
+    http, _fake, key = library_client
+    resp = http.post("/api/open-url", json={"kind": "anilist", "key": key, "query": "Show A"})
+    assert resp.status_code == 200
+    assert resp.get_json()["url"].startswith("https://anilist.co/search/anime?search=")
+    resp = http.post("/api/open-url", json={"kind": "nyaa", "query": "Show A"})
+    assert "nyaa.si" in resp.get_json()["url"] and "Show+A" in resp.get_json()["url"]
+    resp = http.post("/api/open-url", json={"kind": "livechart", "query": "x"})
+    assert resp.get_json()["url"] == "https://www.livechart.me/schedule"
+    assert http.post(
+        "/api/open-url", json={"kind": "evil", "query": "x"}
+    ).status_code == 400
+
+
+def test_open_url_anilist_pinned_id(client, library_client):
+    http, fake, key = library_client
+    pin_show_a(http, fake, key)
+    url = http.post("/api/open-url", json={"kind": "anilist", "key": key}).get_json()["url"]
+    assert url == "https://anilist.co/anime/1"
+
+
+# ---------------------------------------------------------------------------
+# move
+# ---------------------------------------------------------------------------
+
+
+def test_move_to_second_root_migrates_state(library_client, tmp_path, completed_root):
+    http, _fake, key = library_client
+    ongoing = tmp_path / "Ongoing"
+    ongoing.mkdir()
+    http.post("/api/roots", json={"path": str(ongoing), "kind": "ongoing"})
+    pin_show_a(http, _fake, key)
+    http.post("/api/fav", json={"key": key})
+    http.post("/api/watched", json={"key": key, "count": 1})
+
+    resp = http.post("/api/move", json={"key": key, "dest_root": str(ongoing)})
+    assert resp.status_code == 200, resp.get_json()
+    new_key = resp.get_json()["key"]
+    assert new_key != key
+    assert (ongoing / "Show A" / EP1).is_file()
+    assert (ongoing / "Show A" / "1.txt").is_file()
+    assert not (completed_root / "Show A").exists()
+
+    entries = http.get("/api/library").get_json()["entries"]
+    moved = [e for e in entries if e["key"] == new_key]
+    assert len(moved) == 1
+    assert moved[0]["root_kind"] == "ongoing"
+    assert moved[0]["watched"] == 1
+    assert moved[0]["favorite"] is True
+    assert moved[0]["total"] == 2  # meta migrated under the new key
+    # Old key no longer resolves.
+    assert http.get("/api/show", query_string={"key": key}).status_code == 404
+
+
+def test_move_same_root_400_and_unregistered_dest_400(library_client, completed_root):
+    http, _fake, key = library_client
+    resp = http.post("/api/move", json={"key": key, "dest_root": str(completed_root)})
+    assert resp.status_code == 400
+    resp = http.post("/api/move", json={"key": key, "dest_root": "/not/registered"})
+    assert resp.status_code == 400
+
+
+def test_move_collision_400_no_migration(library_client, tmp_path, completed_root):
+    http, _fake, key = library_client
+    dest = tmp_path / "Dest"
+    (dest / "Show A").mkdir(parents=True)
+    http.post("/api/roots", json={"path": str(dest), "kind": "ongoing"})
+    resp = http.post("/api/move", json={"key": key, "dest_root": str(dest)})
+    assert resp.status_code == 400
+    assert "already exists" in resp.get_json()["error"]
+    # Source untouched and still the tracked entry.
+    assert (completed_root / "Show A" / EP1).is_file()
+    assert http.get("/api/show", query_string={"key": key}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# settings / picker
+# ---------------------------------------------------------------------------
+
+
+def test_settings_get_and_put_persists(client, app_dirs):
+    http, _fake = client
+    body = http.get("/api/settings").get_json()
+    assert body["open_browser"] is True
+    assert body["config_dir"] == str(app_dirs["config"])
+    assert body["data_dir"] == str(app_dirs["data"])
+    resp = http.put("/api/settings", json={"open_browser": False})
+    assert resp.status_code == 200
+    assert resp.get_json()["open_browser"] is False
+    # Persisted on disk.
+    from anime_tracker.settings import load_settings
+    assert load_settings(app_dirs["config"] / "settings.json").open_browser is False
+
+
+def test_settings_put_rejects_bad_types(client):
+    http, _fake = client
+    assert http.put("/api/settings", json={"open_browser": "yes"}).status_code == 400
+    assert http.put("/api/settings", json={"player_preset": 3}).status_code == 400
+    # roots are not edited through PUT /api/settings
+    assert http.put("/api/settings", json={"roots": []}).status_code == 400
+
+
+def test_picker_lists_home_children(client, tmp_path):
+    http, _fake = client
+    base = tmp_path / "pick"
+    (base / "Alpha").mkdir(parents=True)
+    (base / "beta").mkdir()
+    (base / "file.txt").touch()
+    body = http.get("/api/picker", query_string={"path": str(base)}).get_json()
+    assert body["current"] == str(base)
+    assert [d["name"] for d in body["dirs"]] == ["Alpha", "beta"]
+    if sys.platform == "win32":
+        # Windows picker exposes drive roots alongside child dirs.
+        assert body["drives"] and all(d.endswith("\\") for d in body["drives"])
+    else:
+        assert body["drives"] == []
+    assert http.get("/api/picker", query_string={"path": str(base / "missing")}).status_code == 404
+
+
+def test_picker_no_path_defaults(client, app_dirs, monkeypatch):
+    http, _fake = client
+    app_dirs["config"].mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(app_dirs["config"]))
+    monkeypatch.setenv("USERPROFILE", str(app_dirs["config"]))
+    body = http.get("/api/picker").get_json()
+    if sys.platform == "win32":
+        # Windows picker starts at the drive list, not the home dir.
+        assert body["current"] == ""
+        assert body["drives"]
+    else:
+        assert body["current"] == str(app_dirs["config"])
+
+
+# ---------------------------------------------------------------------------
+# covers route
+# ---------------------------------------------------------------------------
+
+
+def test_covers_route_serves_existing(client, app_dirs):
+    http, _fake = client
+    covers = app_dirs["covers"]
+    covers.mkdir(parents=True, exist_ok=True)
+    (covers / "42.jpg").write_bytes(b"\xff\xd8fakejpeg")
+    resp = http.get("/covers/42")
+    assert resp.status_code == 200
+    assert resp.data == b"\xff\xd8fakejpeg"
+
+
+@pytest.mark.parametrize("bad", ["../settings", "abc", "12x", "..%2f42", "42.jpg%00"])
+def test_covers_route_rejects_bad_ids(client, bad):
+    http, _fake = client
+    resp = http.get(f"/covers/{bad}", follow_redirects=False)
+    assert resp.status_code in (400, 404)
+
+
+def test_covers_route_missing_404(client):
+    http, _fake = client
+    assert http.get("/covers/999").status_code == 404
+
+
+def test_cover_url_in_entry_view(client, library_client, app_dirs):
+    http, fake, key = library_client
+    pin_show_a(http, fake, key)
+    covers = app_dirs["covers"]
+    covers.mkdir(parents=True, exist_ok=True)
+    (covers / "1.jpg").write_bytes(b"x")
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["cover"] == "/covers/1"
+
+
+# ---------------------------------------------------------------------------
+# startup resilience / config_path injection
+# ---------------------------------------------------------------------------
+
+
+def test_corrupt_settings_falls_back_to_defaults(app_dirs):
+    app_dirs["config"].mkdir(parents=True, exist_ok=True)
+    (app_dirs["config"] / "settings.json").write_text("{not json", encoding="utf-8")
+    app = app_module.create_app(client=FakeClient(), launcher=RecordingLauncher())
+    app.config["TESTING"] = True
+    http = app.test_client()
+    assert http.get("/api/health").status_code == 200
+    body = http.get("/api/settings").get_json()
+    assert isinstance(body.get("settings_error"), str) and body["settings_error"]
+
+
+def test_config_path_injection(tmp_path):
+    cfg = tmp_path / "cfg" / "settings.json"
+    data = tmp_path / "data"
+    cfg.parent.mkdir(parents=True)
+    from anime_tracker.settings import save_settings
+    save_settings(cfg, Settings(roots=[Root(path=str(tmp_path), kind="ongoing")], open_browser=False))
+    app = app_module.create_app(config_path=cfg, data_dir=data, client=FakeClient(),
+                                launcher=RecordingLauncher())
+    app.config["TESTING"] = True
+    http = app.test_client()
+    body = http.get("/api/settings").get_json()
+    assert body["open_browser"] is False
+    assert body["data_dir"] == str(data)
+
+
+def test_launcher_lookup_error_is_502_not_500(library_client):
+    http, _fake, key = library_client
+    services = _services(http)
+    services.settings.player_preset = "custom"
+    services.settings.player_custom_path = None
+    resp = http.post("/api/play", json={"key": key, "item_index": 0})
+    assert resp.status_code == 502
+    assert resp.get_json()["error"]
+
+
+def test_watched_rejects_bool_and_non_int(library_client):
+    http, _fake, key = library_client
+    assert http.post("/api/watched", json={"key": key, "count": True}).status_code == 400
+    assert http.post("/api/watched", json={"key": key, "count": "2"}).status_code == 400
+    assert http.post("/api/watched", json={"key": key}).status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1 (review findings)
+# ---------------------------------------------------------------------------
+
+
+def test_play_response_has_no_argv_leak(library_client, launcher):
+    http, _fake, key = library_client
+    services = _services(http)
+    services.settings.player_preset = "custom"
+    services.settings.player_custom_path = "/fake/player/player bin"
+    resp = http.post("/api/play", json={"key": key, "item_index": 0})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert "argv" not in body
+    assert "/fake/player/player bin" not in resp.get_data(as_text=True)
+    assert body["ok"] is True
+    assert body["key"] == key
+    assert body["item_index"] == 0
+    # The launcher still received the full argv internally.
+    assert launcher.calls and launcher.calls[0][0] == "/fake/player/player bin"
+
+
+def test_open_folder_response_has_no_argv_leak(library_client, launcher):
+    http, _fake, key = library_client
+    services = _services(http)
+    services.settings.file_manager_preset = "custom"
+    services.settings.file_manager_custom_path = "/fake/fm"
+    resp = http.post("/api/open-folder", json={"key": key, "item_index": 0})
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert "argv" not in body
+    assert body["ok"] is True
+    assert launcher.calls
+
+
+def test_play_missing_index_400(library_client):
+    http, _fake, key = library_client
+    resp = http.post("/api/play", json={"key": key})
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]
+
+
+@pytest.mark.parametrize("bad_index", ["0", True, False, 1.5, [0], {"i": 0}])
+def test_play_non_integer_index_400(library_client, bad_index):
+    http, _fake, key = library_client
+    resp = http.post("/api/play", json={"key": key, "item_index": bad_index})
+    assert resp.status_code == 400
+    assert "error" in resp.get_json()
+
+
+@pytest.mark.parametrize("bad_index", [-1, 2, 99])
+def test_play_out_of_range_index_404(library_client, bad_index):
+    http, _fake, key = library_client
+    resp = http.post("/api/play", json={"key": key, "item_index": bad_index})
+    assert resp.status_code == 404
+    assert "error" in resp.get_json()
+
+
+@pytest.mark.parametrize("bad_index", ["0", True, 1.5])
+def test_open_folder_bad_index_types_400(library_client, bad_index):
+    http, _fake, key = library_client
+    resp = http.post("/api/open-folder", json={"key": key, "item_index": bad_index})
+    assert resp.status_code == 400
+    assert "error" in resp.get_json()
+
+
+@pytest.mark.parametrize("bad_index", [-1, 99])
+def test_open_folder_out_of_range_404(library_client, bad_index):
+    http, _fake, key = library_client
+    resp = http.post("/api/open-folder", json={"key": key, "item_index": bad_index})
+    assert resp.status_code == 404
+
+
+def test_stale_index_after_cache_refresh_clean_4xx(library_client, completed_root):
+    """Index seen via /api/show, then the cache refreshes to fewer items:
+    play with the now-stale index must be a clean 4xx, not a 500/wrong file."""
+    http, _fake, key = library_client
+    services = _services(http)
+    services.settings.player_preset = "custom"
+    services.settings.player_custom_path = "/fake/player"
+    show = http.get("/api/show", query_string={"key": key}).get_json()
+    assert len(show["items"]) == 2
+    # Remove episode 2 from disk and force re-discovery (cache refresh).
+    (completed_root / "Show A" / EP2).unlink()
+    services.invalidate()
+    resp = http.post("/api/play", json={"key": key, "item_index": 1})
+    assert resp.status_code == 404
+    assert "error" in resp.get_json()
+    # And index 0 still resolves against the refreshed cache entry.
+    resp = http.post("/api/play", json={"key": key, "item_index": 0})
+    assert resp.status_code == 200
+
+
+def test_put_settings_mixed_valid_invalid_leaves_everything_unchanged(client, app_dirs):
+    http, _fake = client
+    assert http.put("/api/settings", json={"name_mode": "romaji"}).status_code == 200
+    settings_path = app_dirs["config"] / "settings.json"
+    before_text = settings_path.read_text(encoding="utf-8")
+    before = http.get("/api/settings").get_json()
+    # Valid field + invalid field in one payload: nothing may change.
+    resp = http.put(
+        "/api/settings",
+        json={"open_browser": False, "name_mode": "bogus"},
+    )
+    assert resp.status_code == 400
+    assert settings_path.read_text(encoding="utf-8") == before_text
+    after = http.get("/api/settings").get_json()
+    assert after["open_browser"] == before["open_browser"] is True
+    assert after["name_mode"] == "romaji"
+
+
+def test_put_settings_rejects_coercion_traps_and_bad_presets(client, app_dirs):
+    http, _fake = client
+    assert http.put("/api/settings", json={"player_preset": "bogus-preset"}).status_code == 400
+    assert http.put("/api/settings", json={"open_browser": "false"}).status_code == 400
+    assert http.put("/api/settings", json={"open_browser": 0}).status_code == 400
+    assert http.put("/api/settings", json={"player_custom_path": 42}).status_code == 400
+    assert http.put("/api/settings", json={"file_manager_preset": ["x"]}).status_code == 400
+    # Valid preset ids and null resets still work.
+    resp = http.put("/api/settings", json={"player_preset": "vlc", "player_custom_path": None})
+    assert resp.status_code == 200
+    assert resp.get_json()["player_preset"] == "vlc"
+    resp = http.put("/api/settings", json={"player_preset": None})
+    assert resp.get_json()["player_preset"] == "auto"
+
+
+def test_history_payloads_strip_raw_key(library_client):
+    http, _fake, key = library_client
+    http.post("/api/watched", json={"key": key, "count": 1})
+    show = http.get("/api/show", query_string={"key": key}).get_json()
+    assert show["history"]
+    assert all("key" not in rec for rec in show["history"])
+    assert show["history"][0]["to"] == 1
+    hist = http.get("/api/history", query_string={"key": key}).get_json()
+    assert all("key" not in rec for rec in hist["entries"])
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1: entry_view synopsis/airing fields, manual un-finish,
+# open-app-dir
+# ---------------------------------------------------------------------------
+
+
+def test_entry_view_description_and_next_airing(library_client):
+    http, fake, key = library_client
+    fake.by_id[1] = metadata.AniListEntry(
+        anilist_id=1,
+        title_romaji="Show A",
+        title_english="Show A EN",
+        score=82.0,
+        year=2024,
+        status="RELEASING",
+        total_episodes=12,
+        description="A synopsis with <markup> & entities.",
+        next_airing_at=1797000000,
+        cover_url=None,
+    )
+    pin_show_a(http, fake, key)
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["description"] == "A synopsis with <markup> & entities."
+    assert entry["next_airing_at"] == 1797000000
+    show = http.get("/api/show", query_string={"key": key}).get_json()
+    assert show["description"] == "A synopsis with <markup> & entities."
+    assert show["next_airing_at"] == 1797000000
+
+
+def test_entry_view_description_and_next_airing_none_without_meta(library_client):
+    http, _fake, _key = library_client
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["description"] is None
+    assert entry["next_airing_at"] is None
+
+
+def test_manual_unfinish_via_finish_route(library_client):
+    http, _fake, _key = library_client
+    resp = http.post("/api/finish-add", json={"url_or_id": 1})
+    assert resp.status_code == 200, resp.get_json()
+    finished = http.get("/api/library").get_json()["finished"]
+    assert any(f["key"] == "manual:1" and f["finished"] for f in finished)
+
+    resp = http.post("/api/finish", json={"key": "manual:1", "finished": False})
+    assert resp.status_code == 200, resp.get_json()
+    body = resp.get_json()
+    assert body["finished"] is False
+    assert body["finished_at"] is None
+    assert body["total"] is None
+    assert body["rewatches"] == 0
+    finished = http.get("/api/library").get_json()["finished"]
+    assert [f for f in finished if f["key"] == "manual:1"] == []
+
+
+def test_manual_mark_finished_true_is_400(library_client):
+    http, _fake, _key = library_client
+    resp = http.post("/api/finish", json={"key": "manual:1", "finished": True})
+    assert resp.status_code == 400
+    assert "AniList URL" in resp.get_json()["error"]
+
+
+def test_manual_unfinish_unknown_wellformed_key_succeeds(library_client):
+    # Append-only log semantics: unmarking a well-formed manual key that
+    # was never added records an unfinished event and succeeds.
+    http, _fake, _key = library_client
+    resp = http.post("/api/finish", json={"key": "manual:99", "finished": False})
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["finished"] is False
+
+
+@pytest.mark.parametrize("bad_key", ["manual:abc", "manual:", "manual:0", "manual:-3"])
+def test_manual_bad_shape_keys_400(library_client, bad_key):
+    http, _fake, _key = library_client
+    resp = http.post("/api/finish", json={"key": bad_key, "finished": False})
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]
+
+
+def test_finish_unknown_garbage_key_still_404(client):
+    http, _fake = client
+    resp = http.post("/api/finish", json={"key": "/no/such/entry", "finished": False})
+    assert resp.status_code == 404
+
+
+def test_open_app_dir_launches_file_manager(client, launcher, app_dirs):
+    http, _fake = client
+    services = _services(http)
+    services.settings.file_manager_preset = "custom"
+    services.settings.file_manager_custom_path = "/fake/fm"
+    resp = http.post("/api/open-app-dir", json={"which": "data"})
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json() == {"ok": True, "which": "data"}
+    assert launcher.calls[-1] == ["/fake/fm", str(app_dirs["data"])]
+    # No argv / absolute path leak in the response body.
+    assert str(app_dirs["data"]) not in resp.get_data(as_text=True)
+    assert "argv" not in resp.get_json()
+    resp = http.post("/api/open-app-dir", json={"which": "config"})
+    assert resp.status_code == 200
+    assert launcher.calls[-1] == ["/fake/fm", str(app_dirs["config"])]
+
+
+def test_open_app_dir_bad_which_400(client):
+    http, _fake = client
+    for bad in ("bogus", "", 3, ["data"], None):
+        body = {} if bad is None else {"which": bad}
+        resp = http.post("/api/open-app-dir", json=body) if bad is not None else http.post("/api/open-app-dir", json={"which": None})
+        assert resp.status_code == 400, (bad, resp.get_json())
+
+
+def test_error_messages_do_not_embed_absolute_paths(library_client, completed_root):
+    http, _fake, key = library_client
+    # Picker 404 for a nonexistent folder: generic message.
+    resp = http.get("/api/picker", query_string={"path": str(completed_root / "missing")})
+    assert resp.status_code == 404
+    assert str(completed_root) not in resp.get_json()["error"]
+    # Open-url with junk query/key types: generic, no echo of the query.
+    resp = http.post("/api/open-url", json={"kind": "bogus", "query": str(completed_root)})
+    assert resp.status_code == 400
+    assert str(completed_root) not in resp.get_json()["error"]
+
+
+# ---------------------------------------------------------------------------
+# Final fix round: Host-header validation, corrupt JSONL, manual keys
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/api/health", "/"])
+def test_non_loopback_host_rejected_403(client, path):
+    http, _fake = client
+    resp = http.get(path, headers={"Host": "evil.example.com"})
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]
+
+
+def test_non_loopback_host_rejected_on_post(client):
+    http, _fake = client
+    resp = http.post(
+        "/api/fav", json={"key": "/whatever"}, headers={"Host": "evil.example.com"}
+    )
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]
+
+
+def test_empty_host_rejected_403(client):
+    http, _fake = client
+    resp = http.get("/api/health", headers={"Host": ""})
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]
+
+
+@pytest.mark.parametrize(
+    "host", ["localhost", "localhost:8765", "127.0.0.1", "127.0.0.1:8765", "[::1]:8765", "[::1]"]
+)
+def test_loopback_hosts_allowed(client, host):
+    http, _fake = client
+    resp = http.get("/api/health", headers={"Host": host})
+    assert resp.status_code == 200, host
+
+
+def test_corrupt_finished_jsonl_still_serves_library(library_client):
+    http, _fake, _key = library_client
+    services = _services(http)
+    services.finished_path.parent.mkdir(parents=True, exist_ok=True)
+    services.finished_path.write_text(
+        '{"key": "manual:1", "name": "X", "kind": "finished", "total": 2, "ts": 1.0}\n'
+        '{"key": "manual:1", "kind": "finis\n'  # torn line
+        "not json at all\n",
+        encoding="utf-8",
+    )
+    resp = http.get("/api/library")
+    assert resp.status_code == 200
+    finished = resp.get_json()["finished"]
+    assert any(f["key"] == "manual:1" for f in finished)
+
+
+def test_manual_unfinish_canonicalizes_underscore_key(library_client):
+    http, fake, _key = library_client
+    fake.by_id[123] = meta(123, romaji="Show 123")
+    resp = http.post("/api/finish-add", json={"url_or_id": 123})
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["key"] == "manual:123"
+    finished = http.get("/api/library").get_json()["finished"]
+    assert any(f["key"] == "manual:123" for f in finished)
+
+    # int("1_23") == 123, but the raw key is not the canonical log key.
+    resp = http.post("/api/finish", json={"key": "manual:1_23", "finished": False})
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["finished"] is False
+    finished = http.get("/api/library").get_json()["finished"]
+    assert [f for f in finished if f["key"] == "manual:123"] == []

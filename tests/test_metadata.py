@@ -1,0 +1,528 @@
+"""Hermetic tests for titles + AniList metadata (no network)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from anime_tracker import metadata, titles
+from anime_tracker.library import Entry
+from anime_tracker.settings import Root
+
+
+def make_entry(name: str, parent: str = "Completed") -> Entry:
+    root = Root(path="/library", kind="completed")
+    return Entry(path=Path("/library") / parent / name, root=root, name=name)
+
+
+def media_dict(mid=21, romaji="One Piece", english="One Piece", native="ONE PIECE",
+               synonyms=("OP",), score=87, year=1999, status="RELEASING",
+               episodes=1100, next_airing_at=1700000000, genres=("Action", "Adventure"),
+               description="Pirates.", cover_url="https://img.example/21.jpg",
+               fmt="TV", include_next=True):
+    d = {
+        "id": mid,
+        "title": {"romaji": romaji, "english": english, "native": native},
+        "synonyms": list(synonyms),
+        "averageScore": score,
+        "seasonYear": year,
+        "startDate": {"year": year},
+        "status": status,
+        "episodes": episodes,
+        "genres": list(genres),
+        "description": description,
+        "coverImage": {"extraLarge": cover_url, "large": cover_url},
+        "format": fmt,
+    }
+    if include_next:
+        d["nextAiringEpisode"] = {"episode": (episodes or 0) + 1, "airingAt": next_airing_at}
+    return d
+
+
+def gql_media(**kw):
+    return {"data": {"Media": media_dict(**kw)}}
+
+
+class FakeClock:
+    def __init__(self, start=1000.0):
+        self.now = start
+        self.sleeps = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def recording_transport(payload_fn):
+    calls = []
+
+    def transport(url, payload, timeout):
+        calls.append((url, payload, timeout))
+        out = payload_fn(payload, len(calls))
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    transport.calls = calls
+    return transport
+
+
+# ---------------------------------------------------------------- clean_title
+
+@pytest.mark.parametrize("raw,expected_title,expected_season", [
+    ("[HorribleSubs] Frieren Beyond Journeys End 1080p", "Frieren Beyond Journeys End", None),
+    ("[SubsPlease] Spy x Family Season 2 (2023) 1080p WEB-DL x265", "Spy x Family", 2),
+    ("Frieren S02 2160p BluRay REMUX FLAC", "Frieren", 2),
+    ("Given.1080p.WEB-DL.x264.AAC", "Given", None),
+    ("[Group] Show.Name.S01E01.1080p.mkv", "Show Name", 1),
+    ("Show - 2nd Season 720p", "Show", 2),
+    ("Show (Season 3)", "Show", 3),
+    ("Mushoku Tensei II", "Mushoku Tensei II", 2),  # trailing roman: season extracted, kept in title
+    ("The Promised Neverland 2", "The Promised Neverland", 2),
+    ("Show 2024 1080p", "Show", None),
+])
+def test_clean_title(raw, expected_title, expected_season):
+    cleaned, season = titles.clean_title(raw)
+    assert cleaned == expected_title
+    assert season == expected_season
+
+
+def test_clean_title_keeps_trailing_one():
+    cleaned, season = titles.clean_title("Show 1")
+    assert season is None
+    assert cleaned == "Show 1"
+
+
+def test_normalize_title_strips_diacritics_and_punctuation():
+    assert titles.normalize_title("Shōnen: Café!") == titles.normalize_title("shonen cafe")
+    assert titles.normalize_title("  ONE--Piece!! ") == "one piece"
+
+
+def test_title_candidates_include_parent_and_season_variants():
+    entry = make_entry("Spy x Family Season 2", parent="Spring 2024")
+    cands = titles.title_candidates(entry)
+    assert "Spy x Family" in cands
+    assert "Spring" in cands  # parent basename, year stripped
+    assert any(str(c).rstrip().endswith("2") for c in cands)
+    # de-duplicated
+    assert len(cands) == len(set(cands))
+
+
+# ---------------------------------------------------------------- AniListClient
+
+def test_fetch_by_id_maps_fields():
+    transport = recording_transport(lambda payload, n: gql_media())
+    clock = FakeClock()
+    client = metadata.AniListClient(transport=transport, min_interval=0, clock=clock.time, sleep=clock.sleep)
+    entry = client.fetch_by_id(21)
+    assert entry is not None
+    assert entry.anilist_id == 21
+    assert entry.title_romaji == "One Piece"
+    assert entry.title_native == "ONE PIECE"
+    assert entry.synonyms == ["OP"]
+    assert entry.score == 87.0
+    assert entry.year == 1999
+    assert entry.total_episodes == 1100
+    assert entry.next_airing_at == 1700000000
+    assert entry.cover_url == "https://img.example/21.jpg"
+    assert client.last_error == ""
+    assert "21" not in transport.calls[0][1]["query"]  # id passed as variable, not interpolated
+
+
+def test_fetch_by_id_missing_fields_never_keyerrors():
+    def payload_fn(payload, n):
+        return {"data": {"Media": {"id": 5, "title": {"romaji": "X"}}}}
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    entry = client.fetch_by_id(5)
+    assert entry is not None and entry.anilist_id == 5
+    assert entry.title_english is None and entry.score is None
+    assert entry.genres == [] and entry.synonyms == []
+    assert entry.to_dict()["anilist_id"] == 5
+    assert metadata.AniListEntry.from_dict(entry.to_dict()) == entry
+
+
+def test_throttle_enforces_interval_with_fake_clock():
+    transport = recording_transport(lambda payload, n: gql_media())
+    clock = FakeClock()
+    client = metadata.AniListClient(transport=transport, min_interval=0.8, clock=clock.time, sleep=clock.sleep)
+    client.fetch_by_id(21)
+    # second call immediately: must sleep ~0.8 before hitting transport
+    client.fetch_by_id(22)
+    assert clock.sleeps == pytest.approx([0.8])
+    assert len(transport.calls) == 2
+
+
+def test_transport_error_returns_none_and_sets_last_error():
+    transport = recording_transport(lambda payload, n: RuntimeError("boom"))
+    client = metadata.AniListClient(transport=transport, min_interval=0)
+    assert client.fetch_by_id(21) is None
+    assert "boom" in client.last_error
+    assert client.search("x") == []
+    assert client.fetch_bulk([1, 2]) == {}
+
+
+def test_graphql_error_sets_last_error():
+    transport = recording_transport(lambda payload, n: {"errors": [{"message": "Not Found"}]})
+    client = metadata.AniListClient(transport=transport, min_interval=0)
+    assert client.fetch_by_id(999) is None
+    assert client.last_error == "Not Found"
+
+
+def test_fetch_bulk_paginates_50_per_request():
+    def payload_fn(payload, n):
+        ids = payload["variables"]["ids"]
+        return {"data": {"Page": {"media": [media_dict(mid=i) for i in ids]}}}
+    transport = recording_transport(payload_fn)
+    clock = FakeClock()
+    client = metadata.AniListClient(transport=transport, min_interval=0, clock=clock.time, sleep=clock.sleep)
+    result = client.fetch_bulk(list(range(1, 80)))
+    assert sorted(result) == list(range(1, 80))
+    assert len(transport.calls) == 2
+    # Disjoint <=50 chunks: every request must ask for page 1.
+    assert [c[1]["variables"].get("page") for c in transport.calls] == [1, 1]
+    assert transport.calls[0][1]["variables"]["ids"] == list(range(1, 51))
+    assert transport.calls[1][1]["variables"]["ids"] == list(range(51, 80))
+    q = transport.calls[0][1]["query"]
+    assert "id_in" in q and "Page" in q
+
+
+def test_search_maps_list():
+    def payload_fn(payload, n):
+        return {"data": {"Page": {"media": [media_dict(), media_dict(mid=2, romaji="Other")]}}}
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    results = client.search("one piece")
+    assert [r.anilist_id for r in results] == [21, 2]
+
+
+def test_malformed_payloads_never_raise():
+    # Non-numeric score/year degrade to None on that node, id still maps.
+    bad = media_dict(); bad["averageScore"] = "high!"; bad["seasonYear"] = "soon"
+    bad["episodes"] = "many"; bad["nextAiringEpisode"] = {"airingAt": "later"}
+    bad["synonyms"] = "notalist"; bad["genres"] = 7
+    client = metadata.AniListClient(transport=recording_transport(lambda p, n: {"data": {"Media": bad}}), min_interval=0)
+    entry = client.fetch_by_id(21)
+    assert entry is not None and entry.anilist_id == 21
+    assert entry.score is None
+    assert entry.year == 1999  # junk seasonYear falls back to startDate.year
+    assert entry.total_episodes is None and entry.next_airing_at is None
+    assert entry.synonyms == [] and entry.genres == []
+    # from_dict likewise tolerates junk numerics.
+    junk = metadata.AniListEntry.from_dict({"anilist_id": 3, "score": "x", "year": [], "synonyms": "nope"})
+    assert junk is not None and junk.score is None and junk.year is None and junk.synonyms == []
+    # String errors entry doesn't raise; message is surfaced.
+    client2 = metadata.AniListClient(transport=recording_transport(lambda p, n: {"errors": ["plain failure"]}), min_interval=0)
+    assert client2.fetch_by_id(1) is None and "plain failure" in client2.last_error
+    client3 = metadata.AniListClient(transport=recording_transport(lambda p, n: {"errors": [42]}), min_interval=0)
+    assert client3.fetch_by_id(1) is None and client3.last_error
+    # Non-dict Page / media degrades to empty results.
+    client4 = metadata.AniListClient(transport=recording_transport(lambda p, n: {"data": {"Page": "nope"}}), min_interval=0)
+    assert client4.search("x") == [] and client4.fetch_bulk([1]) == {}
+    client5 = metadata.AniListClient(transport=recording_transport(lambda p, n: {"data": {"Page": {"media": ["junk", None, media_dict()]}}}), min_interval=0)
+    assert [r.anilist_id for r in client5.search("x")] == [21]
+    # Non-dict Media / data degrade to None.
+    client6 = metadata.AniListClient(transport=recording_transport(lambda p, n: {"data": {"Media": [1, 2]}}), min_interval=0)
+    assert client6.fetch_by_id(1) is None
+
+
+# ---------------------------------------------------------------- matching
+
+def _entry_obj(mid, romaji, english=None, native=None, synonyms=()):
+    return metadata.AniListEntry(
+        anilist_id=mid, title_romaji=romaji, title_english=english, title_native=native,
+        synonyms=list(synonyms), score=None, year=None, status="FINISHED",
+        total_episodes=12, next_airing_at=None, genres=[], description=None,
+        cover_url=None, format="TV",
+    )
+
+
+def test_pick_best_match_prefers_season_match():
+    entry = make_entry("Spy x Family Season 2")
+    s1 = _entry_obj(1, "Spy x Family")
+    s2 = _entry_obj(2, "Spy x Family Season 2")
+    assert metadata.pick_best_match(entry, [s1, s2]).anilist_id == 2
+
+
+def test_pick_best_match_penalizes_season_mismatch():
+    entry = make_entry("Spy x Family Season 2")
+    s1 = _entry_obj(1, "Spy x Family")
+    assert metadata.pick_best_match(entry, [s1]) is None
+
+
+def test_pick_best_match_none_for_gibberish():
+    entry = make_entry("Zzqq Xylophone Unrelated")
+    cand = _entry_obj(1, "Naruto Shippuden")
+    assert metadata.pick_best_match(entry, [cand]) is None
+    assert metadata.pick_best_match(entry, []) is None
+
+
+def test_pick_best_match_uses_synonyms_and_native():
+    entry = make_entry("Shingeki no Kyojin")
+    cand = _entry_obj(1, "Attack on Titan", synonyms=["Shingeki no Kyojin"])
+    assert metadata.pick_best_match(entry, [cand]) is not None
+
+
+def test_pick_best_match_rejects_longer_prefix_titles():
+    # Regression: startswith must not accept a different, longer-titled work.
+    bleach = _entry_obj(1, "Bleach: Thousand-Year Blood War")
+    assert metadata.pick_best_match(make_entry("Bleach"), [bleach]) is None
+    naruto = _entry_obj(2, "Naruto Shippuden")
+    assert metadata.pick_best_match(make_entry("Naruto"), [naruto]) is None
+
+
+def test_pick_best_match_trailing_roman_season():
+    entry = make_entry("Mushoku Tensei II")
+    s1 = _entry_obj(1, "Mushoku Tensei")
+    s2 = _entry_obj(2, "Mushoku Tensei II")
+    assert metadata.pick_best_match(entry, [s1]) is None
+    assert metadata.pick_best_match(entry, [s1, s2]).anilist_id == 2
+
+
+def test_clean_title_trailing_roman_season():
+    assert titles.clean_title("Mushoku Tensei II") == ("Mushoku Tensei II", 2)
+
+
+# ---------------------------------------------------------------- MetaStore / TTL / covers
+
+def _store(tmp_path):
+    return metadata.MetaStore(tmp_path / "meta.json", tmp_path / "covers")
+
+
+def test_store_roundtrip_and_pin(tmp_path):
+    store = _store(tmp_path)
+    entry = _entry_obj(21, "One Piece")
+    store.set_pin("k1", 21, entry)
+    assert store.pinned_id("k1") == 21
+    rec = store.get("k1")
+    assert rec["pinned_id"] == 21
+    assert rec["meta"]["anilist_id"] == 21
+    store.clear_pin("k1")
+    assert store.pinned_id("k1") is None
+    # pin survives reload
+    store.set_pin("k1", 21, entry)
+    assert _store(tmp_path).pinned_id("k1") == 21
+
+
+def _record(store, key, entry, fetched_at):
+    store.put(key, {"pinned_id": None, "meta": entry.to_dict(), "fetched_at": fetched_at})
+
+
+def test_is_fresh_ttls(tmp_path):
+    store = _store(tmp_path)
+    now = 1_000_000.0
+    airing = _entry_obj(1, "A", )
+    airing.status = "RELEASING"; airing.genres = ["Action"]; airing.cover_url = "https://x/1.jpg"
+    fin = _entry_obj(2, "B"); fin.genres = ["Action"]; fin.cover_url = "https://x/2.jpg"
+    _record(store, "a", airing, now - 7 * 3600)
+    _record(store, "b", fin, now - 29 * 86400)
+    assert store.is_fresh(store.get("a"), now) is False
+    # cover FILE absent -> stale despite cover_url + TTL
+    assert store.is_fresh(store.get("b"), now) is False
+    (tmp_path / "covers").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "covers" / "2.jpg").write_bytes(b"x")
+    assert store.is_fresh(store.get("b"), now) is True
+    # missing cover -> stale even when finished & recent
+    nocover = _entry_obj(3, "C"); nocover.genres = ["Action"]; nocover.cover_url = None
+    _record(store, "c", nocover, now)
+    assert store.is_fresh(store.get("c"), now) is False
+    # missing genres -> stale
+    nogenre = _entry_obj(4, "D"); nogenre.cover_url = "https://x/4.jpg"
+    _record(store, "d", nogenre, now)
+    assert store.is_fresh(store.get("d"), now) is False
+    assert store.is_fresh(None, now) is False
+    # deleting the cover file makes a TTL-fresh record stale again
+    (tmp_path / "covers" / "2.jpg").unlink()
+    assert store.is_fresh(store.get("b"), now) is False
+
+
+def test_cover_download_and_no_op(tmp_path):
+    calls = []
+
+    def opener(url, timeout=10):
+        calls.append(url)
+        return b"\xff\xd8\xff\xe0fake-jpeg-data"
+
+    store = metadata.MetaStore(tmp_path / "meta.json", tmp_path / "covers", opener=opener)
+    entry = _entry_obj(21, "One Piece")
+    entry.cover_url = "https://img.example/21.jpg"
+    assert store.ensure_cover(entry) is True
+    p = metadata.cover_path(tmp_path / "covers", 21)
+    assert p is not None and p.read_bytes().startswith(b"\xff\xd8")
+    assert store.ensure_cover(entry) is True
+    assert len(calls) == 1  # second call no-op
+    assert metadata.cover_path(tmp_path / "covers", 999) is None
+    assert metadata.cover_path(tmp_path / "covers", None) is None
+
+
+def test_cover_failure_is_false_and_no_file(tmp_path):
+    def opener(url, timeout=10):
+        raise RuntimeError("nope")
+    store = metadata.MetaStore(tmp_path / "meta.json", tmp_path / "covers", opener=opener)
+    entry = _entry_obj(21, "One Piece"); entry.cover_url = "https://img.example/21.jpg"
+    assert store.ensure_cover(entry) is False
+    assert metadata.cover_path(tmp_path / "covers", 21) is None
+    entry2 = _entry_obj(22, "X"); entry2.cover_url = None
+    assert store.ensure_cover(entry2) is False
+
+
+# ---------------------------------------------------------------- sync
+
+def test_failed_sync_preserves_record_byte_identical(tmp_path):
+    store = _store(tmp_path)
+    cached = _entry_obj(21, "One Piece"); cached.genres = ["Action"]; cached.cover_url = "https://x/21.jpg"
+    _record(store, "k1", cached, fetched_at=500.0)
+    meta_file = tmp_path / "meta.json"
+    before = meta_file.read_bytes()
+    transport = recording_transport(lambda payload, n: RuntimeError("outage"))
+    client = metadata.AniListClient(transport=transport, min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("One Piece"), key="k1", force=True, now=2000.0)
+    assert result is not None and result.anilist_id == 21  # cached returned
+    assert meta_file.read_bytes() == before
+
+
+def test_pinned_sync_fetches_by_id_not_search(tmp_path):
+    store = _store(tmp_path)
+    pinned = _entry_obj(21, "Wrong Name")
+    store.set_pin("k1", 21, pinned)
+    queries = []
+
+    def payload_fn(payload, n):
+        queries.append(payload["query"])
+        return gql_media(mid=21, romaji="One Piece")
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("Totally Different"), key="k1", force=True, now=2000.0)
+    assert result.anilist_id == 21 and result.title_romaji == "One Piece"
+    assert any("Media(id:" in q or "$id" in q for q in queries)
+    assert not any("search:" in q for q in queries)
+
+
+def test_unpinned_sync_searches_and_stores(tmp_path):
+    store = _store(tmp_path)
+    def op(url, timeout=10):
+        return b"jpeg-bytes"
+    store._opener = op
+
+    def payload_fn(payload, n):
+        if "search:" in payload["query"]:
+            return {"data": {"Page": {"media": [media_dict(romaji="One Piece")]}}}
+        return gql_media()
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("One Piece"), key="k1", now=2000.0)
+    assert result is not None and result.anilist_id == 21
+    rec = store.get("k1")
+    assert rec["meta"]["anilist_id"] == 21
+    assert rec["fetched_at"] == 2000.0
+    assert metadata.cover_path(tmp_path / "covers", 21) is not None
+
+
+def test_sync_entry_fresh_record_skips_fetch(tmp_path):
+    store = _store(tmp_path)
+    cached = _entry_obj(21, "One Piece"); cached.genres = ["Action"]; cached.cover_url = "https://x/21.jpg"
+    _record(store, "k1", cached, fetched_at=1999.0)
+    (tmp_path / "covers").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "covers" / "21.jpg").write_bytes(b"x")  # fresh requires cover file
+    def payload_fn(payload, n):
+        raise AssertionError("should not be called")
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("One Piece"), key="k1", now=2000.0)
+    assert result.anilist_id == 21
+
+
+def test_set_pin_stamps_fresh_fetched_at(tmp_path):
+    store = _store(tmp_path)
+    entry = _entry_obj(21, "One Piece")
+    store.set_pin("k1", 21, entry, now=1234.0)
+    assert store.get("k1")["fetched_at"] == 1234.0
+    # Re-pinning refreshes the timestamp rather than preserving the old one.
+    store.set_pin("k1", 21, entry, now=9999.0)
+    assert store.get("k1")["fetched_at"] == 9999.0
+
+
+def test_ensure_cover_fs_failure_returns_false(tmp_path):
+    # covers_dir path is a regular file -> mkdir/mkstemp fail with OSError.
+    blocker = tmp_path / "blocker"; blocker.write_text("x")
+    store = metadata.MetaStore(tmp_path / "meta.json", blocker / "covers",
+                               opener=lambda url, timeout=10: b"jpeg")
+    entry = _entry_obj(21, "One Piece"); entry.cover_url = "https://img.example/21.jpg"
+    assert store.ensure_cover(entry) is False
+
+
+def test_sync_entry_does_not_lock_in_seasonless_early_hit(tmp_path):
+    # First query returns only a season-less S1 candidate; a later
+    # season-variant query surfaces the S2 entry, which must win.
+    store = _store(tmp_path)
+    store._opener = lambda url, timeout=10: b"jpeg"
+    def payload_fn(payload, n):
+        q = payload["variables"].get("search", "")
+        if str(q).rstrip().endswith("2"):
+            return {"data": {"Page": {"media": [media_dict(mid=2, romaji="Spy x Family Season 2")]}}}
+        return {"data": {"Page": {"media": [media_dict(mid=1, romaji="Spy x Family")]}}}
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("Spy x Family Season 2"), key="k1", now=2000.0)
+    assert result is not None and result.anilist_id == 2
+
+
+def test_sync_all_bulk_and_progress(tmp_path):
+    store = _store(tmp_path)
+    e1 = _entry_obj(1, "One Piece"); e1.genres = ["A"]; e1.cover_url = "https://x/1.jpg"
+    store.set_pin("k1", 1, e1)
+    # stale record so sync_all refreshes it (set_pin stamps wall-clock)
+    rec = store.get("k1"); rec["fetched_at"] = 3000.0 - 31 * 86400; store.put("k1", rec)
+    def payload_fn(payload, n):
+        ids = payload["variables"].get("ids") or []
+        return {"data": {"Page": {"media": [media_dict(mid=i) for i in ids]}}}
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    store._opener = lambda url, timeout=10: b"jpeg"
+    progress = metadata.sync_all(client, store, [(make_entry("One Piece"), "k1")], now=3000.0)
+    assert progress == {"done": 1, "total": 1}
+    assert store.get("k1")["fetched_at"] == 3000.0
+    assert metadata.sync_all(client, store, []) == {"done": 0, "total": 0}
+
+
+def test_corrupt_pinned_id_is_none_not_raise(tmp_path):
+    store = _store(tmp_path)
+    entry = _entry_obj(21, "One Piece")
+    store.put("k1", {"pinned_id": "abc", "meta": entry.to_dict(), "fetched_at": 1000.0})
+    assert store.pinned_id("k1") is None
+    # Numeric strings still parse (safe-int semantics preserved).
+    store.put("k2", {"pinned_id": "21", "meta": entry.to_dict(), "fetched_at": 1000.0})
+    assert store.pinned_id("k2") == 21
+
+
+def test_sync_entry_corrupt_pin_falls_back_to_search(tmp_path):
+    store = _store(tmp_path)
+    store._opener = lambda url, timeout=10: b"jpeg"
+    cached = _entry_obj(21, "One Piece")
+    store.put("k1", {"pinned_id": "abc", "meta": cached.to_dict(), "fetched_at": 1000.0})
+
+    def payload_fn(payload, n):
+        assert "search:" in payload["query"]  # fell back to fuzzy matching
+        return {"data": {"Page": {"media": [media_dict()]}}}
+
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("One Piece"), key="k1", force=True, now=2000.0)
+    assert result is not None and result.anilist_id == 21
+
+
+def test_sync_all_corrupt_pin_and_meta_id_do_not_raise(tmp_path):
+    store = _store(tmp_path)
+    store._opener = lambda url, timeout=10: b"jpeg"
+    entry = _entry_obj(21, "One Piece")
+    meta_dict = entry.to_dict()
+    meta_dict["anilist_id"] = "xyz"
+    store.put("k1", {"pinned_id": "abc", "meta": meta_dict, "fetched_at": 1000.0})
+
+    def payload_fn(payload, n):
+        if "search:" in payload["query"]:
+            return {"data": {"Page": {"media": [media_dict()]}}}
+        ids = payload["variables"].get("ids") or []
+        return {"data": {"Page": {"media": [media_dict(mid=i) for i in ids]}}}
+
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    progress = metadata.sync_all(client, store, [(make_entry("One Piece"), "k1")], now=3000.0)
+    assert progress == {"done": 1, "total": 1}
+    assert store.get("k1")["meta"]["anilist_id"] == 21

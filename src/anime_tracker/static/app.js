@@ -1,0 +1,1299 @@
+/* Anime Tracker SPA — vanilla JS, no framework, no build step.
+   Consumes the Task 8 JSON contract exactly. Every server/user string
+   rendered into HTML passes through esc() first. */
+(function () {
+  "use strict";
+
+  // ---------- helpers ----------
+  function esc(value) {
+    if (value === null || value === undefined) return "";
+    return String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function $(selector, root) {
+    return (root || document).querySelector(selector);
+  }
+
+  async function api(path, options) {
+    var opts = options || {};
+    opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+    if (opts.body && typeof opts.body !== "string") opts.body = JSON.stringify(opts.body);
+    var resp = await fetch(path, opts);
+    var data = null;
+    try { data = await resp.json(); } catch (e) { data = null; }
+    if (!resp.ok) {
+      var message = (data && data.error) || ("Request failed (" + resp.status + ").");
+      var err = new Error(message);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  var toastTimer = null;
+  function toast(message, isError) {
+    var el = $("#toast");
+    el.textContent = message || "";
+    el.className = isError ? "toast error" : "toast";
+    if (toastTimer) clearTimeout(toastTimer);
+    if (message) {
+      toastTimer = setTimeout(function () { el.textContent = ""; }, 6000);
+    }
+  }
+  function toastError(err) {
+    toast(err && err.message ? err.message : "Something went wrong.", true);
+  }
+
+  function fmtDate(ts) {
+    if (ts === null || ts === undefined) return "";
+    var d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return "";
+    return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  }
+  function fmtDateTime(ts) {
+    if (ts === null || ts === undefined) return "";
+    var d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return "";
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+  function fmtSize(bytes) {
+    if (bytes === null || bytes === undefined) return "";
+    var n = Number(bytes);
+    if (isNaN(n)) return "";
+    if (n >= 1073741824) return (n / 1073741824).toFixed(1) + " GB";
+    if (n >= 1048576) return (n / 1048576).toFixed(0) + " MB";
+    if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
+    return n + " B";
+  }
+  function fmtScore(score) {
+    if (score === null || score === undefined) return "";
+    var n = Number(score);
+    return isNaN(n) ? "" : n.toFixed(1);
+  }
+  function initialOf(title) {
+    var t = String(title || "?").trim();
+    return t ? t.charAt(0).toUpperCase() : "?";
+  }
+
+  // ---------- state ----------
+  var state = {
+    roots: [],
+    entries: [],
+    finished: [],
+    tab: "all",
+    query: "",
+    sort: "title",
+    sortDir: 1, // 1 asc, -1 desc
+    nameMode: "folder",
+    lastWatchedByName: {}, // name -> newest ts, from /api/history
+    selectedKey: null, // keyboard selection in the grid
+    detailKey: null,
+    detail: null,
+    version: null,
+    setupRoots: [], // roots added during the setup wizard
+    pickerContext: null, // {onAdd(root), container} while a picker is mounted
+  };
+
+  var NAME_MODES = ["folder", "english", "romaji"];
+  var NAME_MODE_LABELS = { folder: "folder", english: "English", romaji: "romaji" };
+
+  var PLAYER_PRESETS = [
+    ["auto", "Auto-detect"],
+    ["mpv", "mpv"],
+    ["vlc", "VLC media player"],
+    ["mpc-hc", "MPC-HC"],
+    ["mpc-be", "MPC-BE"],
+    ["potplayer", "PotPlayer"],
+    ["smplayer", "SMPlayer"],
+    ["haruna", "Haruna"],
+    ["custom", "Custom…"],
+  ];
+  var FILE_MANAGER_PRESETS = [
+    ["auto", "Auto-detect"],
+    ["explorer", "Windows Explorer"],
+    ["dolphin", "Dolphin"],
+    ["nautilus", "Nautilus (Files)"],
+    ["thunar", "Thunar"],
+    ["nemo", "Nemo"],
+    ["xdg-open", "xdg-open"],
+    ["custom", "Custom…"],
+  ];
+
+  // ---------- view switching ----------
+  var libraryEl = $("#library");
+  var detailEl = $("#detail");
+  var setupEl = $("#setup");
+
+  function showView(which) {
+    libraryEl.hidden = which !== "library";
+    detailEl.hidden = which !== "detail";
+    setupEl.hidden = which !== "setup";
+    $("#tabs").style.visibility = which === "setup" ? "hidden" : "";
+    $("#search").disabled = which === "setup";
+  }
+
+  // ---------- data loading ----------
+  function loadLibrary() {
+    return api("/api/library").then(function (data) {
+      state.roots = data.roots || [];
+      state.entries = data.entries || [];
+      state.finished = data.finished || [];
+      if (state.roots.length === 0) {
+        renderSetupRoots();
+        showView("setup");
+        state.setupPicker = initPicker($("#setup-picker"), handleSetupRootAdded, $("#setup-error"));
+      } else {
+        showView(state.detailKey ? "detail" : "library");
+        renderLibrary();
+        // Refresh the name→last-watched map so the last-watched sort
+        // stays current (history payloads strip entry keys, so the map
+        // is keyed by entry name).
+        loadLastWatched().then(function () {
+          if (!state.detailKey && state.roots.length) renderLibrary();
+        });
+        if (state.detailKey) refreshDetail(false);
+      }
+      loadStats();
+      return data;
+    }).catch(function (err) {
+      toastError(err);
+    });
+  }
+
+  function loadStats() {
+    return api("/api/stats").then(function (s) {
+      var parts = [];
+      parts.push(s.episodes_this_week + " episode" + (s.episodes_this_week === 1 ? "" : "s") + " this week");
+      parts.push(s.shows_touched_this_week + " show" + (s.shows_touched_this_week === 1 ? "" : "s") + " touched");
+      parts.push("streak: " + s.streak_days + "d");
+      parts.push(s.finished_this_year + " finished this year");
+      $("#stats-line").textContent = parts.join(" · ");
+    }).catch(function () { /* status line is non-critical */ });
+  }
+
+  function loadLastWatched() {
+    return api("/api/history?limit=500").then(function (data) {
+      var map = {};
+      (data.entries || []).forEach(function (rec) {
+        if (rec && rec.name && typeof rec.ts === "number") {
+          if (!map[rec.name] || rec.ts > map[rec.name]) map[rec.name] = rec.ts;
+        }
+      });
+      state.lastWatchedByName = map;
+    }).catch(function () { /* sort falls back gracefully */ });
+  }
+
+  // ---------- counts / filtering / sorting ----------
+  function counts() {
+    var c = { all: state.entries.length, ongoing: 0, completed: 0, favorites: 0, finished: state.finished.length };
+    state.entries.forEach(function (e) {
+      if (e.root_kind === "ongoing") c.ongoing += 1;
+      else if (e.root_kind === "completed") c.completed += 1;
+      if (e.favorite) c.favorites += 1;
+    });
+    return c;
+  }
+
+  function matchesQuery(e) {
+    if (!state.query) return true;
+    var hay = [e.name, e.title, e.title_romaji, e.title_english, e.title_native]
+      .filter(Boolean).join(" ").toLowerCase();
+    return hay.indexOf(state.query.toLowerCase()) !== -1;
+  }
+
+  function filteredEntries() {
+    var list = state.entries.filter(function (e) {
+      if (state.tab === "ongoing" && e.root_kind !== "ongoing") return false;
+      if (state.tab === "completed" && e.root_kind !== "completed") return false;
+      if (state.tab === "favorites" && !e.favorite) return false;
+      return matchesQuery(e);
+    });
+    var dir = state.sortDir;
+    function totalOf(e) { return e.total !== null && e.total !== undefined ? e.total : e.available; }
+    var comparators = {
+      "title": function (a, b) {
+        return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
+      },
+      "score": function (a, b) { return (a.score || -1) - (b.score || -1); },
+      "year": function (a, b) { return (a.year || 0) - (b.year || 0); },
+      "airing": function (a, b) {
+        // Soonest next-aired first; entries with no upcoming airing
+        // (null) sort last, title breaks ties.
+        var na = (a.next_airing_at === null || a.next_airing_at === undefined) ? Infinity : a.next_airing_at;
+        var nb = (b.next_airing_at === null || b.next_airing_at === undefined) ? Infinity : b.next_airing_at;
+        if (na !== nb) return na - nb;
+        return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
+      },
+      "last-watched": function (a, b) {
+        var la = state.lastWatchedByName[a.name] || 0;
+        var lb = state.lastWatchedByName[b.name] || 0;
+        if (la !== lb) return la - lb;
+        return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
+      },
+      "most-behind": function (a, b) {
+        var ba = Math.max(0, (totalOf(a) || 0) - a.watched);
+        var bb = Math.max(0, (totalOf(b) || 0) - b.watched);
+        if (ba !== bb) return ba - bb;
+        return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
+      },
+    };
+    var cmp = comparators[state.sort] || comparators.title;
+    list.sort(function (a, b) { return dir * cmp(a, b); });
+    return list;
+  }
+
+  // ---------- library rendering ----------
+  function progressOf(e) {
+    var total = e.total !== null && e.total !== undefined ? e.total : e.available;
+    return { watched: e.watched, total: total };
+  }
+
+  function metaLine(e) {
+    var parts = [];
+    if (e.year) parts.push(String(e.year));
+    if (e.score !== null && e.score !== undefined) parts.push("★ " + fmtScore(e.score));
+    if (e.status) parts.push(String(e.status).toLowerCase());
+    if (e.root_kind) parts.push(e.root_kind);
+    var p = progressOf(e);
+    parts.push(p.watched + "/" + (p.total === null || p.total === undefined ? "?" : p.total));
+    return parts.join(" · ");
+  }
+
+  function renderLibrary() {
+    var c = counts();
+    $("#count-all").textContent = "(" + c.all + ")";
+    $("#count-ongoing").textContent = "(" + c.ongoing + ")";
+    $("#count-completed").textContent = "(" + c.completed + ")";
+    $("#count-favorites").textContent = "(" + c.favorites + ")";
+    $("#count-finished").textContent = "(" + c.finished + ")";
+    document.querySelectorAll("#tabs button[data-tab]").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-tab") === state.tab);
+    });
+    var favBtn = $("#fav-btn");
+    if (favBtn && state.detail) favBtn.textContent = state.detail.favorite ? "♥ Favorited" : "♡ Favorite";
+
+    var grid = $("#grid");
+    var finishedList = $("#finished-list");
+    var empty = $("#library-empty");
+
+    if (state.tab === "finished") {
+      grid.hidden = true;
+      finishedList.hidden = false;
+      empty.hidden = true;
+      renderFinished(finishedList);
+      return;
+    }
+    grid.hidden = false;
+    finishedList.hidden = true;
+
+    var list = filteredEntries();
+    grid.innerHTML = list.map(function (e, i) {
+      var p = progressOf(e);
+      var pct = p.total ? Math.min(100, Math.round((p.watched / p.total) * 100)) : 0;
+      var cover = e.cover
+        ? '<img src="' + esc(e.cover) + '" alt="" loading="lazy">'
+        : '<div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div>";
+      var stamp = e.finished ? '<span class="finished-stamp">FINISHED</span>' : "";
+      var next = e.next_on_disk ? '<div class="card-next">next ep ' + esc(e.next_on_disk) + "</div>" : "";
+      var fav = e.favorite ? ' <span class="fav-mark" title="Favorite">♥</span>' : "";
+      return '<div class="card' + (state.selectedKey === e.key ? " selected" : "") + '" role="option" tabindex="-1" data-key="' + esc(e.key) + '" data-index="' + i + '">' +
+        '<div class="cover-plate">' + cover + stamp + "</div>" +
+        '<div class="card-title">' + esc(e.title || e.name) + fav + "</div>" +
+        '<div class="card-meta">' + esc(metaLine(e)) + "</div>" +
+        '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
+        next +
+        "</div>";
+    }).join("");
+
+    empty.hidden = list.length > 0;
+    if (!list.length) {
+      empty.textContent = state.query
+        ? "No shows match that search."
+        : "No shows here yet. Add a library root in Settings.";
+    }
+    grid.querySelectorAll(".card").forEach(function (card) {
+      card.addEventListener("click", function () {
+        selectEntry(card.getAttribute("data-key"), false);
+        openDetail(card.getAttribute("data-key"));
+      });
+    });
+  }
+
+  function renderFinished(container) {
+    var rows = state.finished.slice().sort(function (a, b) {
+      return (b.finished_at || 0) - (a.finished_at || 0);
+    });
+    var totalEps = 0;
+    rows.forEach(function (f) { if (typeof f.total === "number") totalEps += f.total; });
+    var html = '<div class="finished-head">' +
+      "<h2>Finished</h2>" +
+      '<span class="muted mono">' + rows.length + " show" + (rows.length === 1 ? "" : "s") +
+      " · " + totalEps + " episodes</span>" +
+      '<button type="button" id="finish-add-open" class="primary">Add by AniList URL…</button>' +
+      "</div>";
+    if (!rows.length) {
+      html += '<p class="empty-note">Nothing finished yet. Mark a show finished from its detail view, or add one by AniList URL.</p>';
+    } else {
+      html += rows.map(function (f) {
+        var thumb = f.cover
+          ? '<img src="' + esc(f.cover) + '" alt="">'
+          : '<div class="initial-tile">' + esc(initialOf(f.title || f.name)) + "</div>";
+        var meta = [fmtDate(f.finished_at),
+          (f.total !== null && f.total !== undefined ? f.total + " eps" : ""),
+          f.rewatches ? "rewatch ×" + f.rewatches : ""].filter(Boolean).join(" · ");
+        return '<div class="finished-row">' +
+          '<span class="thumb">' + thumb + "</span>" +
+          "<span><span class=\"f-title\">" + esc(f.title || f.name || f.key) + "</span><br>" +
+          '<span class="f-meta">' + esc(meta) + "</span></span>" +
+          '<span class="spacer"></span>' +
+          (f.key && String(f.key).indexOf("manual:") === 0
+            ? '<button type="button" class="finish-add-remove" data-key="' + esc(f.key) + '">Remove</button>'
+            : "") +
+          "</div>";
+      }).join("");
+    }
+    container.innerHTML = html;
+    var addBtn = $("#finish-add-open", container);
+    if (addBtn) addBtn.addEventListener("click", openFinishAddDialog);
+    container.querySelectorAll(".finish-add-remove").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        // Folderless (manual:) finished entries are un-finished through
+        // /api/finish with finished:false (see routes_tracking.finish).
+        var manualKey = btn.getAttribute("data-key");
+        api("/api/finish", { method: "POST", body: { key: manualKey, finished: false } })
+          .then(function () {
+            toast("Removed from finished.");
+            return loadLibrary();
+          })
+          .catch(toastError);
+      });
+    });
+  }
+
+  // ---------- detail view ----------
+  function openDetail(key) {
+    state.detailKey = key;
+    state.selectedKey = key;
+    showView("detail");
+    loadDetail(key)
+      .then(function () { window.scrollTo(0, 0); })
+      .catch(function (err) {
+        state.detailKey = null;
+        showView(state.roots.length ? "library" : "setup");
+        renderLibrary();
+        toastError(err);
+      });
+  }
+
+  function refreshDetail(scroll) {
+    if (!state.detailKey) return Promise.resolve();
+    return loadDetail(state.detailKey).catch(function () {
+      state.detailKey = null;
+      state.detail = null;
+      if (state.roots.length) { showView("library"); renderLibrary(); }
+    });
+  }
+
+  function loadDetail(key) {
+    return api("/api/show?key=" + encodeURIComponent(key)).then(function (show) {
+      state.detail = show;
+      state.detailKey = show.key;
+      syncNameModeFrom(show);
+      renderDetail(show);
+      return show;
+    });
+  }
+
+  function syncNameModeFrom() {
+    // /api/show has no name_mode field; the header button label is driven by
+    // state.nameMode, which loadSettings() seeds on boot.
+  }
+
+  function coverBlock(e, big) {
+    if (e.cover) {
+      return '<div class="cover-plate"><img src="' + esc(e.cover) + '" alt=""></div>';
+    }
+    return '<div class="cover-plate"><div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div></div>";
+  }
+
+  function renderDetail(show) {
+    var p = progressOf(show);
+    var pct = p.total ? Math.min(100, Math.round((show.watched / p.total) * 100)) : 0;
+    var chips = [];
+    if (show.year) chips.push('<span class="chip">' + esc(show.year) + "</span>");
+    if (show.score !== null && show.score !== undefined) chips.push('<span class="chip">★ ' + esc(fmtScore(show.score)) + "</span>");
+    if (show.status) chips.push('<span class="chip">' + esc(String(show.status).toLowerCase()) + "</span>");
+    if (show.root_kind) chips.push('<span class="chip">' + esc(show.root_kind) + "</span>");
+    if (show.total !== null && show.total !== undefined) chips.push('<span class="chip">' + esc(show.total) + " episodes</span>");
+    (show.genres || []).forEach(function (g) { chips.push('<span class="chip">' + esc(g) + "</span>"); });
+    if (show.finished) chips.push('<span class="chip ok">finished' + (show.finished_at ? " · " + esc(fmtDate(show.finished_at)) : "") + "</span>");
+    if (show.rewatches) chips.push('<span class="chip">rewatches: ' + esc(show.rewatches) + "</span>");
+
+    var altTitles = [show.title_romaji, show.title_english, show.title_native]
+      .filter(function (t, i, arr) { return t && arr.indexOf(t) === i && t !== show.title; });
+
+    var synopsis = show.description
+      ? '<p class="synopsis">' + esc(show.description) + "</p>"
+      : "";
+
+    var prevDisabled = show.watched <= 0 ? " disabled" : "";
+
+    var itemsHtml = "";
+    var lastGroup = null;
+    (show.items || []).forEach(function (item) {
+      if (item.group && item.group !== lastGroup) {
+        itemsHtml += '<tr class="group-row"><td colspan="5">' + esc(item.group) + "</td></tr>";
+        lastGroup = item.group;
+      }
+      var epNum = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
+      // Watched-through state is on-disk ordinal vs the watched count,
+      // independent of AniList episode numbering.
+      var rowClass = (item.index + 1) <= show.watched ? ' class="watched-row"' : "";
+      itemsHtml += "<tr" + rowClass + ' data-index="' + item.index + '">' +
+        '<td class="num">' + esc(epNum) + "</td>" +
+        "<td>" + esc(item.label) + (item.kind === "disc" ? ' <span class="muted mono">[disc]</span>' : "") + "</td>" +
+        '<td class="num">' + esc(fmtSize(item.size)) + "</td>" +
+        '<td class="num mono">' + esc(item.kind || "") + "</td>" +
+        '<td class="row-actions">' +
+          '<button type="button" class="ep-watch" title="Watched through here">✓</button> ' +
+          '<button type="button" class="ep-play">Play</button> ' +
+          '<button type="button" class="ep-reveal">Reveal</button>' +
+        "</td></tr>";
+    });
+    if (!(show.items || []).length) {
+      itemsHtml = '<tr><td colspan="5" class="muted">No playable items found in this folder.</td></tr>';
+    }
+
+    var historyHtml = (show.history || []).map(function (rec) {
+      var when = fmtDateTime(rec.ts);
+      var range = (rec.from !== undefined && rec.to !== undefined)
+        ? esc(rec.from) + " → " + esc(rec.to)
+        : "";
+      return "<li>" + range +
+        ' <span class="h-meta">' + esc(rec.kind || "") + (when ? " · " + esc(when) : "") + "</span></li>";
+    }).join("");
+    if (!historyHtml) historyHtml = '<li class="muted">No progress changes yet.</li>';
+
+    var finishBand = show.finished
+      ? '<button type="button" id="unfinish-btn">Unmark finished</button>' +
+        '<button type="button" id="rewatch-btn">Rewatch — mark finished again</button>' +
+        '<span class="muted mono">finished ' + esc(fmtDate(show.finished_at)) +
+          (show.rewatches ? " · rewatches: " + esc(show.rewatches) : "") + "</span>"
+      : '<button type="button" id="finish-btn" class="primary">Mark finished</button>' +
+        '<span class="muted mono">rewatches: ' + esc(show.rewatches || 0) + "</span>";
+
+    $("#detail-body").innerHTML =
+      '<div class="hero">' +
+        '<div class="hero-cover">' + coverBlock(show) + "</div>" +
+        '<div class="hero-main">' +
+          "<h1>" + esc(show.title || show.name) + "</h1>" +
+          (altTitles.length ? '<div class="alt-titles">' + altTitles.map(esc).join(" · ") + "</div>" : "") +
+          '<div class="chips">' + chips.join("") + "</div>" +
+          synopsis +
+          '<div class="muted mono">' + esc(progressOf(show).watched) + "/" +
+            esc(p.total === null || p.total === undefined ? "?" : p.total) +
+            " watched · " + esc(show.available) + " on disk</div>" +
+          '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
+        "</div>" +
+      "</div>" +
+      '<div class="band" aria-label="Watch controls">' +
+        '<span class="band-label">WATCHED</span>' +
+        '<button type="button" id="watch-minus"' + prevDisabled + ">−</button>" +
+        '<span class="watch-count">' + esc(show.watched) + " / " + esc(p.total === null || p.total === undefined ? "?" : p.total) + "</span>" +
+        '<button type="button" id="watch-plus">+</button>' +
+        '<input type="number" id="watch-set-input" min="0" value="' + esc(show.watched) + '" aria-label="Set watched count">' +
+        '<button type="button" id="watch-set">Set</button>' +
+        '<button type="button" id="watch-undo" title="Undo last progress change (u)">Undo</button>' +
+      "</div>" +
+      '<div class="band" aria-label="Finish controls">' +
+        '<span class="band-label">FINISHED</span>' + finishBand +
+      "</div>" +
+      '<div class="detail-actions">' +
+        '<button type="button" id="fav-btn">' + (show.favorite ? "♥ Favorited" : "♡ Favorite") + "</button>" +
+        '<button type="button" id="open-folder-btn">Open folder</button>' +
+        '<button type="button" id="move-btn">Move…</button>' +
+        '<button type="button" id="pin-btn">' + (show.title_romaji || show.total ? "Re-pin AniList…" : "Pin to AniList…") + "</button>" +
+        '<button type="button" id="unpin-btn"' + (!(show.title_romaji || show.title_english || show.total || show.score || show.status || show.description) ? " disabled" : "") + ">Unpin</button>" +
+        '<button type="button" id="refresh-one-btn">Refresh metadata</button>' +
+        '<button type="button" id="anilist-link">AniList</button>' +
+        '<button type="button" id="nyaa-link">Nyaa</button>' +
+      "</div>" +
+      '<div class="detail-grid">' +
+        '<section class="episodes"><h3>EPISODES</h3>' +
+          '<table class="ep-table"><thead><tr>' +
+          '<th class="num">#</th><th>File</th><th class="num">Size</th><th class="num">Type</th><th></th>' +
+          "</tr></thead><tbody>" + itemsHtml + "</tbody></table></section>" +
+        '<aside class="side-col"><h3>RECENT HISTORY</h3>' +
+          '<ul class="history-list">' + historyHtml + "</ul></aside>" +
+      "</div>";
+
+    wireDetail(show);
+  }
+
+  function afterDetailMutation(message) {
+    return loadLibrary().then(function () {
+      return loadDetail(state.detailKey).then(function () {
+        if (message) toast(message);
+      });
+    });
+  }
+
+  function setWatched(count) {
+    return api("/api/watched", { method: "POST", body: { key: state.detailKey, count: count } })
+      .then(function (r) {
+        var msg = "Watched: " + r.watched;
+        if (r.auto_finished) msg += " — marked finished.";
+        return afterDetailMutation(msg);
+      })
+      .catch(toastError);
+  }
+
+  function undoWatched() {
+    return api("/api/undo", { method: "POST", body: { key: state.detailKey || state.selectedKey } })
+      .then(function (r) {
+        if (state.detailKey) {
+          return afterDetailMutation("Undone — watched " + r.watched + ".");
+        }
+        toast("Undone — watched " + r.watched + ".");
+        return loadLibrary();
+      })
+      .catch(toastError);
+  }
+
+  function toggleFavorite(key) {
+    return api("/api/fav", { method: "POST", body: { key: key } })
+      .then(function (r) {
+        toast(r.favorite ? "Added to favorites." : "Removed from favorites.");
+        if (state.detailKey === key) {
+          return loadLibrary().then(function () { return refreshDetail(); });
+        }
+        return loadLibrary();
+      })
+      .catch(toastError);
+  }
+
+  function openExternal(kind, query) {
+    var body = { kind: kind };
+    if (kind === "anilist" && state.detailKey) body.key = state.detailKey;
+    if (query) body.query = query;
+    if (kind === "nyaa" && state.detailKey) body.key = state.detailKey;
+    return api("/api/open-url", { method: "POST", body: body })
+      .then(function (r) {
+        if (r.url) window.open(r.url, "_blank", "noopener");
+      })
+      .catch(toastError);
+  }
+
+  function wireDetail(show) {
+    $("#detail-back").onclick = function () {
+      state.detailKey = null;
+      state.detail = null;
+      showView("library");
+      renderLibrary();
+    };
+    var minus = $("#watch-minus");
+    if (minus) minus.onclick = function () { setWatched(Math.max(0, show.watched - 1)); };
+    $("#watch-plus").onclick = function () { setWatched(show.watched + 1); };
+    $("#watch-set").onclick = function () {
+      var v = parseInt($("#watch-set-input").value, 10);
+      if (isNaN(v) || v < 0) { toast("Enter a count of 0 or more.", true); return; }
+      setWatched(v);
+    };
+    $("#watch-set-input").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); $("#watch-set").click(); }
+    });
+    $("#watch-undo").onclick = undoWatched;
+
+    var finishBtn = $("#finish-btn");
+    if (finishBtn) finishBtn.onclick = function () {
+      api("/api/finish", { method: "POST", body: { key: show.key, finished: true } })
+        .then(function () { return afterDetailMutation("Marked finished."); })
+        .catch(toastError);
+    };
+    var unfinishBtn = $("#unfinish-btn");
+    if (unfinishBtn) unfinishBtn.onclick = function () {
+      api("/api/finish", { method: "POST", body: { key: show.key, finished: false } })
+        .then(function () { return afterDetailMutation("Unmarked finished."); })
+        .catch(toastError);
+    };
+    var rewatchBtn = $("#rewatch-btn");
+    if (rewatchBtn) rewatchBtn.onclick = function () {
+      // A second finish event is exactly how the log counts a rewatch
+      // (finished_summary: rewatches = finish events − 1).
+      api("/api/finish", { method: "POST", body: { key: show.key, finished: true } })
+        .then(function (r) {
+          return afterDetailMutation("Rewatch logged (rewatches: " + (r.rewatches || 0) + ").");
+        })
+        .catch(toastError);
+    };
+
+    $("#fav-btn").onclick = function () { toggleFavorite(show.key); };
+    $("#open-folder-btn").onclick = function () {
+      api("/api/open-folder", { method: "POST", body: { key: show.key } })
+        .then(function () { toast("Folder opened."); }).catch(toastError);
+    };
+    $("#move-btn").onclick = function () { openMoveDialog(show); };
+    $("#pin-btn").onclick = function () { openPinDialog(show); };
+    $("#unpin-btn").onclick = function () {
+      api("/api/unpin", { method: "POST", body: { key: show.key } })
+        .then(function () { return afterDetailMutation("Unpinned."); })
+        .catch(toastError);
+    };
+    $("#refresh-one-btn").onclick = function () {
+      toast("Refreshing metadata…");
+      api("/api/refresh-one", { method: "POST", body: { key: show.key } })
+        .then(function () { return afterDetailMutation("Metadata refreshed."); })
+        .catch(toastError);
+    };
+    $("#anilist-link").onclick = function () { openExternal("anilist", show.title || show.name); };
+    $("#nyaa-link").onclick = function () { openExternal("nyaa", show.title || show.name); };
+
+    document.querySelectorAll("#detail-body .ep-table tbody tr[data-index]").forEach(function (row) {
+      var idx = Number(row.getAttribute("data-index"));
+      var item = (show.items || [])[idx];
+      var watchBtn = $(".ep-watch", row);
+      if (watchBtn) watchBtn.onclick = function () {
+        // Watched-through is an on-disk ordinal count (index+1 items),
+        // not the AniList episode number shown in the # column.
+        setWatched(idx + 1);
+      };
+      var playBtn = $(".ep-play", row);
+      if (playBtn) playBtn.onclick = function () {
+        api("/api/play", { method: "POST", body: { key: show.key, item_index: idx } })
+          .then(function () { toast("Playing…"); }).catch(toastError);
+      };
+      var revealBtn = $(".ep-reveal", row);
+      if (revealBtn) revealBtn.onclick = function () {
+        api("/api/open-folder", { method: "POST", body: { key: show.key, item_index: idx } })
+          .then(function () { toast("Revealed in file manager."); }).catch(toastError);
+      };
+    });
+  }
+
+  // ---------- selection / keyboard ----------
+  function visibleCards() {
+    return Array.prototype.slice.call(document.querySelectorAll("#grid .card"));
+  }
+  function selectEntry(key, focus) {
+    state.selectedKey = key;
+    document.querySelectorAll("#grid .card").forEach(function (card) {
+      var on = card.getAttribute("data-key") === key;
+      card.classList.toggle("selected", on);
+      if (on && focus) { card.focus(); card.scrollIntoView({ block: "nearest" }); }
+    });
+  }
+  function moveSelection(deltaCols, deltaRows) {
+    var cards = visibleCards();
+    if (!cards.length) return;
+    var grid = $("#grid");
+    var cols = Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(" ").length);
+    var idx = cards.findIndex(function (c) { return c.getAttribute("data-key") === state.selectedKey; });
+    if (idx < 0) idx = 0;
+    var next = idx + deltaRows * cols + deltaCols;
+    next = Math.max(0, Math.min(cards.length - 1, next));
+    selectEntry(cards[next].getAttribute("data-key"), true);
+  }
+
+  function isTypingTarget(el) {
+    if (!el) return false;
+    var tag = (el.tagName || "").toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable;
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    var typing = isTypingTarget(document.activeElement);
+    if (ev.key === "Escape") {
+      if (closeTopDialog()) { ev.preventDefault(); return; }
+      if (typing) { document.activeElement.blur(); return; }
+      if (state.detailKey) {
+        state.detailKey = null; state.detail = null;
+        showView("library"); renderLibrary();
+      }
+      return;
+    }
+    if (typing) return;
+    if (ev.key === "/") {
+      ev.preventDefault();
+      $("#search").focus();
+      return;
+    }
+    var inDetail = !!state.detailKey;
+    switch (ev.key) {
+      case "ArrowRight": case "l": if (!inDetail) { ev.preventDefault(); moveSelection(1, 0); } break;
+      case "ArrowLeft": case "h": if (!inDetail) { ev.preventDefault(); moveSelection(-1, 0); } break;
+      case "ArrowDown": case "j": if (!inDetail) { ev.preventDefault(); moveSelection(0, 1); } break;
+      case "ArrowUp": case "k": if (!inDetail) { ev.preventDefault(); moveSelection(0, -1); } break;
+      case "Enter":
+        if (!inDetail && state.selectedKey) { ev.preventDefault(); openDetail(state.selectedKey); }
+        break;
+      case "f": {
+        var key = state.detailKey || state.selectedKey;
+        if (key) { ev.preventDefault(); toggleFavorite(key); }
+        break;
+      }
+      case "u":
+        if (state.detailKey || state.selectedKey) { ev.preventDefault(); undoWatched(); }
+        break;
+    }
+  });
+
+  // ---------- dialogs ----------
+  function openOverlay(id) { $(id).hidden = false; }
+  function closeOverlay(id) { $(id).hidden = true; }
+  function closeTopDialog() {
+    var ids = ["#finish-add-dialog", "#pin-dialog", "#move-dialog", "#settings-dialog"];
+    for (var i = 0; i < ids.length; i++) {
+      if (!$(ids[i]).hidden) { closeOverlay(ids[i]); return true; }
+    }
+    return false;
+  }
+  document.querySelectorAll(".overlay").forEach(function (ov) {
+    ov.addEventListener("click", function (ev) { if (ev.target === ov) ov.hidden = true; });
+    ov.querySelectorAll("[data-close]").forEach(function (btn) {
+      btn.addEventListener("click", function () { ov.hidden = true; });
+    });
+  });
+
+  // ---------- directory picker (setup + settings) ----------
+  // Mounts into `container`; calls onAdd({path, kind}) after the user picks
+  // a folder + type and presses the add button. The picker itself never
+  // registers roots — the host decides what adding means.
+  // Each picker instance owns its context (container, kind, error sink,
+  // request sequence). Multiple pickers can coexist — e.g. the setup
+  // wizard's picker behind the Settings dialog — without clobbering
+  // each other's navigation state. A per-picker sequence counter drops
+  // stale responses: if a newer loadPicker call superseded this one,
+  // its (then/catch) handlers bail instead of rendering over it.
+  function initPicker(container, onAdd, errorEl) {
+    var ctx = {
+      container: container,
+      onAdd: onAdd,
+      errorEl: errorEl || null,
+      kind: "completed",
+      seq: 0,
+    };
+    state.pickerContext = ctx; // last-mounted picker (compat/reference)
+
+    ctx.showError = function (message) {
+      if (ctx.errorEl) ctx.errorEl.textContent = message || "";
+      var box = $(".picker-error", ctx.container);
+      if (box) {
+        box.hidden = !message;
+        box.textContent = message || "";
+      }
+    };
+
+    ctx.setKind = function (kind) {
+      ctx.kind = kind;
+      var c = $(".kind-completed", ctx.container), o = $(".kind-ongoing", ctx.container);
+      if (c) c.classList.toggle("active", kind === "completed");
+      if (o) o.classList.toggle("active", kind === "ongoing");
+    };
+
+    ctx.load = function (path) {
+      var mySeq = ++ctx.seq;
+      var url = path ? "/api/picker?path=" + encodeURIComponent(path) : "/api/picker";
+      return api(url).then(function (data) {
+        if (mySeq !== ctx.seq) return; // superseded by a newer navigation
+        ctx.container.setAttribute("data-current", data.current || "");
+        ctx.container.setAttribute("data-parent", data.parent || "");
+        ctx.showError("");
+        var crumbs = [];
+        (data.drives || []).forEach(function (d) {
+          crumbs.push('<button type="button" class="crumb picker-drive" data-path="' + esc(d) + '">' + esc(d) + "</button>");
+        });
+        crumbs = crumbs.concat(breadcrumbSegments(data.current || "").map(function (seg) {
+          return '<button type="button" class="crumb" data-path="' + esc(seg.path) + '">' + esc(seg.label) + "</button>";
+        }));
+        $(".picker-crumbs", ctx.container).innerHTML = crumbs.join('<span class="muted">/</span>');
+        $(".picker-current", ctx.container).textContent = data.current || "";
+        var upBtn = $(".picker-up", ctx.container);
+        if (upBtn) upBtn.disabled = !data.parent;
+        var dirs = $(".picker-dirs", ctx.container);
+        dirs.innerHTML = (data.dirs || []).length
+          ? data.dirs.map(function (d) {
+              return '<button type="button" class="picker-dir" data-path="' + esc(d.path) + '">' + esc(d.name) + "</button>";
+            }).join("")
+          : '<div class="muted" style="padding:10px 14px">No subfolders.</div>';
+        dirs.querySelectorAll(".picker-dir").forEach(function (btn) {
+          btn.onclick = function () { ctx.load(btn.getAttribute("data-path")); };
+        });
+        $(".picker-crumbs", ctx.container).querySelectorAll("button").forEach(function (btn) {
+          btn.onclick = function () { ctx.load(btn.getAttribute("data-path")); };
+        });
+      }).catch(function (err) {
+        if (mySeq !== ctx.seq) return;
+        ctx.showError(err.message);
+      });
+    };
+
+    container.innerHTML =
+      '<div class="picker">' +
+        '<div class="picker-bar">' +
+          '<button type="button" class="picker-up">↑ Up</button>' +
+          '<span class="picker-crumbs"></span>' +
+        "</div>" +
+        '<div class="picker-current"></div>' +
+        '<div class="picker-error" hidden></div>' +
+        '<div class="picker-dirs"></div>' +
+        '<div class="picker-foot">' +
+          '<input type="text" class="picker-paste" placeholder="Paste a folder path…" aria-label="Paste a folder path">' +
+          '<span class="kind-toggle" role="group" aria-label="Root type">' +
+            '<button type="button" class="kind-completed active">Completed</button>' +
+            '<button type="button" class="kind-ongoing">Ongoing</button>' +
+          "</span>" +
+          '<button type="button" class="primary picker-add">Add this folder</button>' +
+        "</div>" +
+      "</div>";
+    $(".kind-completed", container).onclick = function () { ctx.setKind("completed"); };
+    $(".kind-ongoing", container).onclick = function () { ctx.setKind("ongoing"); };
+    $(".picker-up", container).onclick = function () {
+      var parent = container.getAttribute("data-parent");
+      if (parent) ctx.load(parent);
+    };
+    $(".picker-paste", container).addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); ctx.load(ev.target.value.trim()); }
+    });
+    $(".picker-add", container).onclick = function () {
+      var paste = $(".picker-paste", container).value.trim();
+      var path = paste || container.getAttribute("data-current") || "";
+      if (!path) { ctx.showError("Choose a folder first."); return; }
+      ctx.onAdd({ path: path, kind: ctx.kind });
+    };
+    ctx.load("");
+    return ctx;
+  }
+
+  function breadcrumbSegments(current) {
+    if (!current) return [];
+    var isWin = /^[A-Za-z]:[\\/]/.test(current);
+    var parts = current.split(/[\\/]+/).filter(Boolean);
+    var segments = [];
+    var acc = isWin ? parts[0] + "\\" : "";
+    if (!isWin && current.charAt(0) === "/") acc = "";
+    if (isWin) {
+      segments.push({ label: parts[0], path: parts[0] + "\\" });
+      acc = parts[0];
+      parts.slice(1).forEach(function (p) {
+        acc = acc + "\\" + p;
+        segments.push({ label: p, path: acc });
+      });
+    } else {
+      segments.push({ label: "/", path: "/" });
+      parts.forEach(function (p) {
+        acc = acc + "/" + p;
+        segments.push({ label: p, path: acc });
+      });
+    }
+    return segments;
+  }
+
+  // ---------- setup wizard ----------
+  function renderSetupRoots() {
+    var box = $("#setup-roots");
+    box.innerHTML = state.setupRoots.map(function (r) {
+      return '<div class="added-root"><span class="kind-badge ' + esc(r.kind) + '">' + esc(r.kind) + "</span>" +
+        "<span>" + esc(r.path) + "</span></div>";
+    }).join("");
+    $("#setup-finish").disabled = state.setupRoots.length === 0;
+  }
+
+  function handleSetupRootAdded(root) {
+    var errEl = $("#setup-error");
+    errEl.textContent = "";
+    api("/api/roots", { method: "POST", body: { path: root.path, kind: root.kind } })
+      .then(function (r) {
+        state.setupRoots.push(r.root || root);
+        state.roots = r.roots || state.roots.concat([root]);
+        renderSetupRoots();
+        toast("Added " + (r.root ? r.root.path : root.path));
+        if (state.setupPicker) state.setupPicker.load(root.path);
+      })
+      .catch(function (err) {
+        errEl.textContent = err.message;
+        if (state.setupPicker) state.setupPicker.showError(err.message);
+      });
+  }
+
+  $("#setup-finish").addEventListener("click", function () {
+    state.setupRoots = [];
+    state.detailKey = null;
+    loadLibrary().then(function () { toast("Library ready."); });
+  });
+
+  // ---------- settings ----------
+  function presetOptions(list, current) {
+    return list.map(function (pair) {
+      var selected = pair[0] === current ? " selected" : "";
+      return '<option value="' + esc(pair[0]) + '"' + selected + ">" + esc(pair[1]) + "</option>";
+    }).join("");
+  }
+
+  function openSettings() {
+    openOverlay("#settings-dialog");
+    var body = $("#settings-body");
+    body.innerHTML = '<p class="muted">Loading settings…</p>';
+    api("/api/settings").then(function (s) {
+      state.nameMode = s.name_mode || "folder";
+      syncNameModeButton();
+      var rootsHtml = (s.roots || []).map(function (r) {
+        return '<div class="root-row"><span class="kind-badge ' + esc(r.kind) + '">' + esc(r.kind) + "</span>" +
+          '<span class="path">' + esc(r.path) + "</span><span style=\"flex:1\"></span>" +
+          '<button type="button" class="root-remove" data-path="' + esc(r.path) + '">Remove</button></div>';
+      }).join("");
+      if (!rootsHtml) rootsHtml = '<p class="muted">No roots yet.</p>';
+      body.innerHTML =
+        (s.settings_error ? '<div class="inline-error">' + esc(s.settings_error) + "</div>" : "") +
+        '<section class="settings-section"><h3>Library folders</h3>' +
+          '<div id="settings-roots">' + rootsHtml + "</div>" +
+          '<div id="settings-picker"></div>' +
+          '<p class="muted">Removing a root keeps your files and progress markers on disk; the folder just leaves the library.</p>' +
+        "</section>" +
+        '<section class="settings-section"><h3>Playback</h3>' +
+          '<div class="field"><label for="set-player">Player</label>' +
+          '<select id="set-player">' + presetOptions(PLAYER_PRESETS, s.player_preset) + "</select>" +
+          '<div class="custom-path-row" id="set-player-custom-row">' +
+          '<input type="text" id="set-player-path" placeholder="Path to player executable" value="' + esc(s.player_custom_path || "") + '"></div></div>' +
+          '<div class="field"><label for="set-fm">File manager</label>' +
+          '<select id="set-fm">' + presetOptions(FILE_MANAGER_PRESETS, s.file_manager_preset) + "</select>" +
+          '<div class="custom-path-row" id="set-fm-custom-row">' +
+          '<input type="text" id="set-fm-path" placeholder="Path to file manager executable" value="' + esc(s.file_manager_custom_path || "") + '"></div></div>' +
+        "</section>" +
+        '<section class="settings-section"><h3>Display &amp; launch</h3>' +
+          '<div class="field check-row"><input type="checkbox" id="set-open-browser"' + (s.open_browser ? " checked" : "") + '>' +
+          '<label for="set-open-browser">Open browser on launch</label></div>' +
+          '<div class="field"><label for="set-name-mode">Display names</label>' +
+          "<select id=\"set-name-mode\">" +
+            NAME_MODES.map(function (m) {
+              return '<option value="' + m + '"' + (m === s.name_mode ? " selected" : "") + ">" +
+                esc({ folder: "Folder name", english: "English title", romaji: "Romaji title" }[m]) + "</option>";
+            }).join("") +
+          "</select></div>" +
+        "</section>" +
+        '<section class="settings-section"><h3>App data</h3>' +
+          '<div class="field"><label>Config folder</label><div class="path-display">' + esc(s.config_dir || "") + "</div>" +
+          '<button type="button" class="copy-path" data-path="' + esc(s.config_dir || "") + '">Copy path</button> ' +
+          '<button type="button" class="open-app-dir" data-which="config">Open folder</button></div>' +
+          '<div class="field"><label>Data folder (metadata, covers, history)</label><div class="path-display">' + esc(s.data_dir || "") + "</div>" +
+          '<button type="button" class="copy-path" data-path="' + esc(s.data_dir || "") + '">Copy path</button> ' +
+          '<button type="button" class="open-app-dir" data-which="data">Open folder</button></div>' +
+        "</section>" +
+        '<div class="dialog-actions"><button type="button" id="settings-cancel">Cancel</button>' +
+        '<button type="button" id="settings-save" class="primary">Save settings</button></div>';
+
+      function syncCustomRows() {
+        $("#set-player-custom-row").style.display = $("#set-player").value === "custom" ? "" : "none";
+        $("#set-fm-custom-row").style.display = $("#set-fm").value === "custom" ? "" : "none";
+      }
+      $("#set-player").addEventListener("change", syncCustomRows);
+      $("#set-fm").addEventListener("change", syncCustomRows);
+      syncCustomRows();
+
+      $("#settings-cancel").onclick = function () { closeOverlay("#settings-dialog"); };
+      $("#settings-save").onclick = function () {
+        var payload = {
+          player_preset: $("#set-player").value,
+          player_custom_path: $("#set-player").value === "custom" ? ($("#set-player-path").value.trim() || null) : null,
+          file_manager_preset: $("#set-fm").value,
+          file_manager_custom_path: $("#set-fm").value === "custom" ? ($("#set-fm-path").value.trim() || null) : null,
+          open_browser: $("#set-open-browser").checked,
+          name_mode: $("#set-name-mode").value,
+        };
+        api("/api/settings", { method: "PUT", body: payload })
+          .then(function (updated) {
+            state.nameMode = updated.name_mode;
+            syncNameModeButton();
+            closeOverlay("#settings-dialog");
+            toast("Settings saved.");
+            return loadLibrary();
+          })
+          .catch(toastError);
+      };
+
+      body.querySelectorAll(".copy-path").forEach(function (btn) {
+        btn.onclick = function () {
+          var path = btn.getAttribute("data-path");
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(path).then(function () { toast("Path copied."); }, function () { toast(path); });
+          } else { toast(path); }
+        };
+      });
+
+      body.querySelectorAll(".open-app-dir").forEach(function (btn) {
+        btn.onclick = function () {
+          api("/api/open-app-dir", { method: "POST", body: { which: btn.getAttribute("data-which") } })
+            .then(function () { toast("Folder opened."); })
+            .catch(toastError);
+        };
+      });
+
+      body.querySelectorAll(".root-remove").forEach(function (btn) {
+        btn.onclick = function () {
+          api("/api/roots/remove", { method: "POST", body: { path: btn.getAttribute("data-path") } })
+            .then(function () {
+              toast("Root removed.");
+              closeOverlay("#settings-dialog");
+              state.detailKey = null; state.detail = null;
+              loadLibrary();
+            })
+            .catch(toastError);
+        };
+      });
+
+      var settingsPicker = initPicker($("#settings-picker"), function (root) {
+        api("/api/roots", { method: "POST", body: { path: root.path, kind: root.kind } })
+          .then(function () {
+            toast("Root added.");
+            closeOverlay("#settings-dialog");
+            state.detailKey = null; state.detail = null;
+            loadLibrary().then(function () { openSettings(); });
+          })
+          .catch(function (err) { settingsPicker.showError(err.message); toast(err.message, true); });
+      }, null);
+    }).catch(function (err) {
+      body.innerHTML = '<div class="inline-error">' + esc(err.message) + "</div>";
+    });
+  }
+
+  // ---------- move dialog ----------
+  function openMoveDialog(show) {
+    openOverlay("#move-dialog");
+    var body = $("#move-body");
+    var sourcePath = show.key || "";
+    var roots = state.roots.length ? state.roots : [];
+    var rows = roots.map(function (r) {
+      var isCurrent = r.path === show.root_path;
+      return '<div class="move-root-row' + (isCurrent ? "" : " selectable") + '" data-path="' + esc(r.path) + '"' +
+        (isCurrent ? ' data-current="1"' : "") + ">" +
+        '<span class="kind-badge ' + esc(r.kind) + '">' + esc(r.kind) + "</span>" +
+        '<span class="path">' + esc(r.path) + "</span>" +
+        (isCurrent ? '<span class="muted mono">current</span>' : "") +
+        "</div>";
+    }).join("");
+    body.innerHTML =
+      '<div class="field"><label>Source</label><div class="path-display">' + esc(sourcePath) + "</div></div>" +
+      '<div class="field"><label>Destination library folder</label>' + rows + "</div>" +
+      '<div class="move-confirm muted" style="margin-bottom:12px">Pick a destination folder.</div>' +
+      '<div class="inline-error move-error" hidden></div>' +
+      '<div class="dialog-actions"><button type="button" id="move-cancel">Cancel</button>' +
+      '<button type="button" id="move-confirm" class="primary" disabled>Move entry</button></div>';
+    var chosen = null;
+    body.querySelectorAll(".move-root-row.selectable").forEach(function (row) {
+      row.addEventListener("click", function () {
+        body.querySelectorAll(".move-root-row").forEach(function (r) { r.classList.remove("selected"); });
+        row.classList.add("selected");
+        chosen = row.getAttribute("data-path");
+        $(".move-confirm", body).textContent = "Move “" + (show.name || "") + "” → " + chosen;
+        $("#move-confirm", body).disabled = false;
+        var errBox = $(".move-error", body);
+        errBox.hidden = true; errBox.textContent = "";
+      });
+    });
+    $("#move-cancel", body).onclick = function () { closeOverlay("#move-dialog"); };
+    $("#move-confirm", body).onclick = function () {
+      if (!chosen) return;
+      var errBox = $(".move-error", body);
+      errBox.hidden = true; errBox.textContent = "";
+      api("/api/move", { method: "POST", body: { key: show.key, dest_root: chosen } })
+        .then(function (r) {
+          closeOverlay("#move-dialog");
+          state.detailKey = r.key;
+          state.selectedKey = r.key;
+          toast("Moved.");
+          loadLibrary().then(function () { return refreshDetail(); });
+        })
+        .catch(function (err) {
+          // Collision and other server errors are shown verbatim.
+          errBox.hidden = false;
+          errBox.textContent = err.message;
+        });
+    };
+  }
+
+  // ---------- pin dialog ----------
+  function openPinDialog(show) {
+    openOverlay("#pin-dialog");
+    var body = $("#pin-body");
+    body.innerHTML =
+      '<div class="field"><label for="pin-search">Search AniList for “' + esc(show.name || "") + '”</label>' +
+      '<input type="text" id="pin-search" value="' + esc(show.name || "") + '" placeholder="Title…"></div>' +
+      '<div class="pin-results muted">Results appear here. Picking one pins it to this entry.</div>';
+    var input = $("#pin-search", body);
+    var results = $(".pin-results", body);
+    var timer = null;
+    function runSearch() {
+      var q = input.value.trim();
+      if (q.length < 2) { results.innerHTML = '<span class="muted">Type at least 2 characters.</span>'; return; }
+      results.innerHTML = '<span class="muted">Searching…</span>';
+      api("/api/search?q=" + encodeURIComponent(q)).then(function (data) {
+        var list = data.results || [];
+        if (!list.length) {
+          results.innerHTML = '<span class="muted">No matches.</span>';
+          return;
+        }
+        results.innerHTML = list.map(function (r) {
+          var title = r.title_english || r.title_romaji || ("AniList #" + r.anilist_id);
+          var meta = [r.year, r.score !== null && r.score !== undefined ? "★ " + fmtScore(r.score) : "", r.title_native]
+            .filter(Boolean).join(" · ");
+          var cover = r.cover_url ? '<img src="' + esc(r.cover_url) + '" alt="">' : "";
+          return '<div class="candidate-row" data-id="' + esc(r.anilist_id) + '" data-title="' + esc(title) + '">' +
+            cover +
+            "<span><span class=\"c-title\">" + esc(title) + "</span><br>" +
+            '<span class="c-meta">' + esc(meta) + "</span></span></div>";
+        }).join("");
+        results.querySelectorAll(".candidate-row").forEach(function (row) {
+          row.addEventListener("click", function () {
+            api("/api/pin", { method: "POST", body: { key: show.key, anilist_id: Number(row.getAttribute("data-id")) } })
+              .then(function () {
+                closeOverlay("#pin-dialog");
+                afterDetailMutation("Pinned to “" + row.getAttribute("data-title") + "”.");
+              })
+              .catch(toastError);
+          });
+        });
+      }).catch(function (err) { results.innerHTML = '<span class="error-text">' + esc(err.message) + "</span>"; });
+    }
+    input.addEventListener("input", function () {
+      clearTimeout(timer);
+      timer = setTimeout(runSearch, 350);
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); clearTimeout(timer); runSearch(); }
+    });
+    runSearch();
+    input.focus();
+  }
+
+  // ---------- add-finished-by-URL dialog ----------
+  function openFinishAddDialog() {
+    openOverlay("#finish-add-dialog");
+    var body = $("#finish-add-body");
+    body.innerHTML =
+      '<div class="field"><label for="fa-url">AniList URL or id</label>' +
+      '<input type="text" id="fa-url" placeholder="https://anilist.co/anime/21/…"></div>' +
+      '<div class="field"><label for="fa-date">Finished date (optional)</label>' +
+      '<input type="date" id="fa-date"></div>' +
+      '<div class="inline-error fa-error" hidden></div>' +
+      '<div class="dialog-actions"><button type="button" id="fa-cancel">Cancel</button>' +
+      '<button type="button" id="fa-add" class="primary">Add to finished</button></div>';
+    $("#fa-cancel", body).onclick = function () { closeOverlay("#finish-add-dialog"); };
+    $("#fa-add", body).onclick = function () {
+      var errBox = $(".fa-error", body);
+      errBox.hidden = true; errBox.textContent = "";
+      var payload = { url_or_id: $("#fa-url", body).value.trim() };
+      var dateVal = $("#fa-date", body).value;
+      if (dateVal) payload.date = dateVal;
+      api("/api/finish-add", { method: "POST", body: payload })
+        .then(function (r) {
+          closeOverlay("#finish-add-dialog");
+          toast("Added “" + (r.title || "") + "” to finished.");
+          loadLibrary();
+        })
+        .catch(function (err) {
+          // 409 duplicate and any other failure: surface the server's words.
+          errBox.hidden = false;
+          errBox.textContent = err.message;
+        });
+    };
+    $("#fa-url", body).focus();
+  }
+
+  // ---------- header controls ----------
+  function syncNameModeButton() {
+    $("#name-mode-btn").textContent = "Titles: " + (NAME_MODE_LABELS[state.nameMode] || state.nameMode);
+  }
+  $("#name-mode-btn").addEventListener("click", function () {
+    var idx = NAME_MODES.indexOf(state.nameMode);
+    var next = NAME_MODES[(idx + 1) % NAME_MODES.length];
+    api("/api/name-mode", { method: "POST", body: { mode: next } })
+      .then(function (r) {
+        state.nameMode = r.name_mode;
+        syncNameModeButton();
+        loadLibrary().then(function () { if (state.detailKey) refreshDetail(); });
+      })
+      .catch(toastError);
+  });
+
+  $("#refresh-btn").addEventListener("click", function () {
+    api("/api/refresh", { method: "POST", body: {} })
+      .then(function () { toast("Refreshing metadata in the background…"); pollSync(); })
+      .catch(toastError);
+  });
+  function pollSync() {
+    api("/api/sync").then(function (s) {
+      if (s.syncing) {
+        toast("Refreshing metadata… " + s.done + "/" + s.total);
+        setTimeout(pollSync, 1200);
+      } else {
+        toast("Metadata refreshed.");
+        loadLibrary();
+      }
+    }).catch(function () { /* ignore */ });
+  }
+
+  $("#livechart-btn").addEventListener("click", function () { openExternal("livechart"); });
+  $("#settings-btn").addEventListener("click", openSettings);
+  $("#detail-back").addEventListener("click", function () {
+    state.detailKey = null; state.detail = null;
+    showView("library"); renderLibrary();
+  });
+
+  document.querySelectorAll("#tabs button[data-tab]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      state.tab = btn.getAttribute("data-tab");
+      state.selectedKey = null;
+      renderLibrary();
+    });
+  });
+
+  var searchTimer = null;
+  $("#search").addEventListener("input", function (ev) {
+    clearTimeout(searchTimer);
+    var value = ev.target.value;
+    searchTimer = setTimeout(function () {
+      state.query = value.trim();
+      renderLibrary();
+    }, 120);
+  });
+
+  $("#sort-select").addEventListener("change", function (ev) {
+    state.sort = ev.target.value;
+    renderLibrary();
+  });
+  $("#sort-dir-btn").addEventListener("click", function (ev) {
+    state.sortDir = state.sortDir === 1 ? -1 : 1;
+    ev.target.textContent = state.sortDir === 1 ? "Asc" : "Desc";
+    renderLibrary();
+  });
+
+  // ---------- 5s version polling ----------
+  function pollVersion() {
+    return api("/api/version").then(function (r) {
+      if (state.version === null) {
+        state.version = r.version;
+        return;
+      }
+      if (r.version !== state.version) {
+        state.version = r.version;
+        if (!setupEl.hidden) return; // picker flow owns its own state
+        loadLibrary();
+      }
+    }).catch(function () { /* server busy/offline: try again next tick */ });
+  }
+  setInterval(pollVersion, 5000);
+
+  // ---------- boot ----------
+  loadLastWatched();
+  api("/api/settings").then(function (s) {
+    state.nameMode = s.name_mode || "folder";
+    syncNameModeButton();
+    if (s.settings_error) toast(s.settings_error, true);
+  }).catch(function () { syncNameModeButton(); });
+  loadLibrary();
+})();
