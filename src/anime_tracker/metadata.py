@@ -161,6 +161,7 @@ class AniListEntry:
     status: str | None = None
     total_episodes: int | None = None
     next_airing_at: int | None = None
+    next_episode: int | None = None
     genres: list[str] = field(default_factory=list)
     description: str | None = None
     cover_url: str | None = None
@@ -178,6 +179,7 @@ class AniListEntry:
             "status": self.status,
             "total_episodes": self.total_episodes,
             "next_airing_at": self.next_airing_at,
+            "next_episode": self.next_episode,
             "genres": list(self.genres),
             "description": self.description,
             "cover_url": self.cover_url,
@@ -202,6 +204,7 @@ class AniListEntry:
             status=data.get("status"),
             total_episodes=_safe_int(data.get("total_episodes")),
             next_airing_at=_safe_int(data.get("next_airing_at")),
+            next_episode=_safe_int(data.get("next_episode")),
             genres=_safe_str_list(data.get("genres")),
             description=data.get("description"),
             cover_url=data.get("cover_url"),
@@ -233,6 +236,7 @@ def _entry_from_media(media) -> AniListEntry | None:
         status=media.get("status"),
         total_episodes=_safe_int(media.get("episodes")),
         next_airing_at=_safe_int(next_airing.get("airingAt")),
+        next_episode=_safe_int(next_airing.get("episode")),
         genres=_safe_str_list(media.get("genres")),
         description=media.get("description"),
         cover_url=cover.get("extraLarge") or cover.get("large"),

@@ -239,6 +239,7 @@ def entry_view(services: TrackerServices, entry) -> dict:
         "status": meta_entry.status if meta_entry else None,
         "description": meta_entry.description if meta_entry else None,
         "next_airing_at": meta_entry.next_airing_at if meta_entry else None,
+        "next_episode": meta_entry.next_episode if meta_entry else None,
         "total": meta_entry.total_episodes if meta_entry else None,
         "genres": list(meta_entry.genres) if meta_entry else [],
         "watched": watched,

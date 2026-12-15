@@ -134,6 +134,26 @@ def test_fetch_by_id_maps_fields():
     assert "21" not in transport.calls[0][1]["query"]  # id passed as variable, not interpolated
 
 
+def test_next_episode_parsed_from_next_airing_episode():
+    entry = metadata._entry_from_media(media_dict(episodes=10))
+    assert entry.next_episode == 11
+    assert entry.next_airing_at == 1700000000
+
+
+def test_next_episode_none_without_next_airing_episode():
+    entry = metadata._entry_from_media(media_dict(include_next=False))
+    assert entry.next_episode is None
+
+
+def test_next_episode_dict_roundtrip_and_legacy_cache():
+    entry = metadata._entry_from_media(media_dict(episodes=10))
+    restored = metadata.AniListEntry.from_dict(entry.to_dict())
+    assert restored.next_episode == 11
+    legacy = entry.to_dict()
+    legacy.pop("next_episode")  # cache written before this field existed
+    assert metadata.AniListEntry.from_dict(legacy).next_episode is None
+
+
 def test_fetch_by_id_missing_fields_never_keyerrors():
     def payload_fn(payload, n):
         return {"data": {"Media": {"id": 5, "title": {"romaji": "X"}}}}
