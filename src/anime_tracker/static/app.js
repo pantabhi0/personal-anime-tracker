@@ -1313,6 +1313,12 @@
     btn.addEventListener("click", function () {
       state.tab = btn.getAttribute("data-tab");
       state.selectedKey = null;
+      if (state.detailKey) {
+        state.detailKey = null;
+        state.detail = null;
+        showView("library");
+        window.scrollTo(0, 0);
+      }
       renderLibrary();
     });
   });
