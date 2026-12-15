@@ -394,7 +394,7 @@
           "<span><span class=\"f-title\">" + esc(f.title || f.name || f.key) + "</span><br>" +
           '<span class="f-meta">' + esc(meta) + "</span></span>" +
           '<span class="spacer"></span>' +
-          (f.key && String(f.key).indexOf("manual:") === 0
+          (f.key
             ? '<button type="button" class="finish-add-remove" data-key="' + esc(f.key) + '">Remove</button>'
             : "") +
           "</div>";
@@ -405,8 +405,9 @@
     if (addBtn) addBtn.addEventListener("click", openFinishAddDialog);
     container.querySelectorAll(".finish-add-remove").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        // Folderless (manual:) finished entries are un-finished through
-        // /api/finish with finished:false (see routes_tracking.finish).
+        // Any finished row un-finishes through /api/finish with
+        // finished:false (see routes_tracking.finish) — including
+        // ghost rows whose folder no longer exists.
         var manualKey = btn.getAttribute("data-key");
         api("/api/finish", { method: "POST", body: { key: manualKey, finished: false } })
           .then(function () {

@@ -1,6 +1,10 @@
 /* Anime Tracker — title-card world. Flat color, hairline rules,
    vermilion accent, no pills/shadows/glass/glow/gradient text. */
 
+/* Author display rules (e.g. .grid) would otherwise override the UA
+   [hidden] handling and hidden views would stay visible. */
+[hidden] { display: none !important; }
+
 @font-face {
   font-family: "IBM Plex Sans";
   src: url("/static/fonts/ibm-plex-sans-latin.woff2") format("woff2");
