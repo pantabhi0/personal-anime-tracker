@@ -262,6 +262,10 @@
     if (e.root_kind) parts.push(e.root_kind);
     var p = progressOf(e);
     parts.push(p.watched + "/" + (p.total === null || p.total === undefined ? "?" : p.total));
+    if (e.status === "RELEASING" && e.next_episode) {
+      var released = e.next_episode - 1;
+      if (released >= 1) parts.push("⬇ " + e.available + "/" + released);
+    }
     return parts.join(" · ");
   }
 
