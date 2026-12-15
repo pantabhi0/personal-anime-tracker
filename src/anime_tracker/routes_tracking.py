@@ -133,6 +133,28 @@ def register(app, services: TrackerServices) -> None:
                     "rewatches": int(summary.get("rewatches") or 0),
                 }
             )
+        # Ghost rows: a currently-finished log key whose folder was
+        # deleted/renamed outside the app has no live entry to resolve,
+        # but un-finishing it is just an append-only log event (same
+        # semantics as the manual branch above). Keys that were never
+        # finished in the log fall through to require_entry (-> 404).
+        if not finished_flag and isinstance(raw_key, str) and raw_key:
+            log_entry = tracking.finished_summary(
+                tracking.read_finished(services.finished_path)
+            ).get(raw_key)
+            if log_entry and log_entry.get("finished"):
+                tracking.unmark_finished(services.finished_path, raw_key)
+                summary = tracking.finished_summary(
+                    tracking.read_finished(services.finished_path)
+                ).get(raw_key, {})
+                return jsonify(
+                    {
+                        "finished": False,
+                        "finished_at": None,
+                        "total": None,
+                        "rewatches": int(summary.get("rewatches") or 0),
+                    }
+                )
         entry, err = require_entry(services, raw_key)
         if err is not None:
             return err

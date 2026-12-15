@@ -991,6 +991,31 @@ def test_finish_unknown_garbage_key_still_404(client):
     assert resp.status_code == 404
 
 
+def test_unfinish_ghost_finished_key_without_live_entry(library_client, tmp_path):
+    http, _fake, _key = library_client
+    services = _services(http)
+    ghost_key = str(tmp_path / "gone" / "Ghost Show")
+    tracking.mark_finished(
+        services.finished_path, ghost_key, name="Ghost Show", total=3, watched=3
+    )
+    assert [f["key"] for f in http.get("/api/library").get_json()["finished"]] == [ghost_key]
+    resp = http.post("/api/finish", json={"key": ghost_key, "finished": False})
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["finished"] is False
+    assert http.get("/api/library").get_json()["finished"] == []
+
+
+def test_ghost_key_cannot_be_marked_finished(library_client, tmp_path):
+    http, _fake, _key = library_client
+    services = _services(http)
+    ghost_key = str(tmp_path / "gone" / "Ghost Show")
+    tracking.mark_finished(
+        services.finished_path, ghost_key, name="Ghost Show", total=3, watched=3
+    )
+    resp = http.post("/api/finish", json={"key": ghost_key, "finished": True})
+    assert resp.status_code == 404, resp.get_json()
+
+
 def test_open_app_dir_launches_file_manager(client, launcher, app_dirs):
     http, _fake = client
     services = _services(http)
