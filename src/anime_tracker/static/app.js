@@ -264,7 +264,13 @@
     parts.push(p.watched + "/" + (p.total === null || p.total === undefined ? "?" : p.total));
     if (e.status === "RELEASING" && e.next_episode) {
       var released = e.next_episode - 1;
-      if (released >= 1) parts.push("⬇ " + e.available + "/" + released);
+      if (released >= 1) {
+        var downloaded =
+          e.latest_downloaded === null || e.latest_downloaded === undefined
+            ? e.available
+            : e.latest_downloaded;
+        parts.push("⬇ " + downloaded + "/" + released);
+      }
     }
     return parts.join(" · ");
   }
