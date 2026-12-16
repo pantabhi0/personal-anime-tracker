@@ -1122,3 +1122,50 @@ def test_manual_unfinish_canonicalizes_underscore_key(library_client):
     assert resp.get_json()["finished"] is False
     finished = http.get("/api/library").get_json()["finished"]
     assert [f for f in finished if f["key"] == "manual:123"] == []
+
+
+# ---------------------------------------------------------------------------
+# latest_downloaded (highest episode number on disk)
+# ---------------------------------------------------------------------------
+
+
+def test_latest_downloaded_contiguous(library_client):
+    http, _fake, _key = library_client
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["available"] == 2
+    assert entry["latest_downloaded"] == 2
+
+
+def test_latest_downloaded_gap_beats_count(client, tmp_path, make_files):
+    http, _fake = client
+    root = tmp_path / "Ongoing"
+    make_files(root, "Gap Show/Gap Show - 01.mkv", "Gap Show/Gap Show - 02.mkv",
+               "Gap Show/Gap Show - 04.mkv")
+    resp = http.post("/api/roots", json={"path": str(root), "kind": "ongoing"})
+    assert resp.status_code == 200, resp.get_json()
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["available"] == 3
+    assert entry["latest_downloaded"] == 4
+
+
+def test_latest_downloaded_none_without_episode_numbers(client, tmp_path, make_bdmv):
+    http, _fake = client
+    root = tmp_path / "Discs"
+    make_bdmv(root / "Disc Show")
+    resp = http.post("/api/roots", json={"path": str(root), "kind": "completed"})
+    assert resp.status_code == 200, resp.get_json()
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["available"] == 1
+    assert entry["latest_downloaded"] is None
+
+
+def test_latest_downloaded_ignores_unnumbered_items(client, tmp_path, make_files, make_bdmv):
+    http, _fake = client
+    root = tmp_path / "Mixed"
+    make_bdmv(root / "Mixed Show" / "Disc 1")
+    make_files(root, "Mixed Show/Mixed Show - 07.mkv")
+    resp = http.post("/api/roots", json={"path": str(root), "kind": "ongoing"})
+    assert resp.status_code == 200, resp.get_json()
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["available"] == 2
+    assert entry["latest_downloaded"] == 7

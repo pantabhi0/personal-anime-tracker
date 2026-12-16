@@ -225,6 +225,8 @@ def entry_view(services: TrackerServices, entry) -> dict:
         cover = f"/covers/{meta_entry.anilist_id}"
     watched = entry.watched
     available = entry.available
+    episodes = [item.episode for item in entry.items if item.episode is not None]
+    latest_downloaded = max(episodes) if episodes else None
     return {
         "key": key,
         "name": entry.name,
@@ -244,6 +246,7 @@ def entry_view(services: TrackerServices, entry) -> dict:
         "genres": list(meta_entry.genres) if meta_entry else [],
         "watched": watched,
         "available": available,
+        "latest_downloaded": latest_downloaded,
         "next_on_disk": watched + 1 if watched < available else None,
         "cover": cover,
         "favorite": key in favorites,
