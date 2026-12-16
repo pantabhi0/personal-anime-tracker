@@ -1162,7 +1162,7 @@ def test_latest_downloaded_none_without_episode_numbers(client, tmp_path, make_b
 def test_latest_downloaded_ignores_unnumbered_items(client, tmp_path, make_files, make_bdmv):
     http, _fake = client
     root = tmp_path / "Mixed"
-    make_bdmv(root / "Mixed Show" / "Disc 1")
+    make_bdmv(root / "Mixed Show" / "Disc")
     make_files(root, "Mixed Show/Mixed Show - 07.mkv")
     resp = http.post("/api/roots", json={"path": str(root), "kind": "ongoing"})
     assert resp.status_code == 200, resp.get_json()
