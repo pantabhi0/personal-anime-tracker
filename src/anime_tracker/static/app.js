@@ -11,8 +11,41 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
+      .replace(/\"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function safeDescriptionHtml(description) {
+    if (description === null || description === undefined || description === "") return "";
+
+    var allowedTags = { BR: true, I: true, B: true, EM: true, STRONG: true };
+    var droppedTags = {
+      SCRIPT: true, STYLE: true, IFRAME: true, OBJECT: true,
+      EMBED: true, SVG: true, MATH: true
+    };
+    var template = document.createElement("template");
+    template.innerHTML = String(description);
+
+    function renderNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return esc(node.nodeValue);
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+
+      var tag = node.tagName;
+      if (droppedTags[tag]) return "";
+
+      var children = "";
+      node.childNodes.forEach(function (child) { children += renderNode(child); });
+      if (tag === "BR") return "<br>";
+      if (allowedTags[tag]) {
+        var safeTag = tag.toLowerCase();
+        return "<" + safeTag + ">" + children + "</" + safeTag + ">";
+      }
+      return children;
+    }
+
+    var result = "";
+    template.content.childNodes.forEach(function (child) { result += renderNode(child); });
+    return result;
   }
 
   function $(selector, root) {
@@ -488,7 +521,7 @@
       .filter(function (t, i, arr) { return t && arr.indexOf(t) === i && t !== show.title; });
 
     var synopsis = show.description
-      ? '<p class="synopsis">' + esc(show.description) + "</p>"
+      ? '<p class="synopsis">' + safeDescriptionHtml(show.description) + "</p>"
       : "";
 
     var prevDisabled = show.watched <= 0 ? " disabled" : "";
