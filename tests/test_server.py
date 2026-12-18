@@ -249,6 +249,23 @@ def test_bdmv_entry_in_library(client, tmp_path, make_bdmv):
     assert show["items"][0]["kind"] == "disc"
 
 
+def test_empty_leaf_folder_is_available_through_show_api(client, tmp_path):
+    http, _fake = client
+    root = tmp_path / "Library"
+    (root / "Upcoming Anime").mkdir(parents=True)
+    assert http.post(
+        "/api/roots", json={"path": str(root), "kind": "completed"}
+    ).status_code == 200
+
+    entries = http.get("/api/library").get_json()["entries"]
+    assert len(entries) == 1
+    show = http.get("/api/show", query_string={"key": entries[0]["key"]})
+
+    assert show.status_code == 200
+    assert show.get_json()["available"] == 0
+    assert show.get_json()["items"] == []
+
+
 # ---------------------------------------------------------------------------
 # show detail
 # ---------------------------------------------------------------------------
@@ -281,6 +298,17 @@ def pin_show_a(http, fake, key):
     resp = http.post("/api/pin", json={"key": key, "anilist_id": 1})
     assert resp.status_code == 200, resp.get_json()
     fake.by_id_calls.clear()
+
+
+def test_watched_endpoint_persists_episode_cutoff(library_client, completed_root):
+    http, _fake, key = library_client
+
+    resp = http.post("/api/watched", json={"key": key, "count": 10})
+
+    assert resp.status_code == 200
+    assert resp.get_json()["watched"] == 10
+    assert (completed_root / "Show A" / "10.txt").is_file()
+    assert not (completed_root / "Show A" / "1.txt").exists()
 
 
 def test_watched_writes_marker_and_auto_finishes(library_client, completed_root):

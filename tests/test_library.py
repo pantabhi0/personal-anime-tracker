@@ -212,6 +212,25 @@ def test_missing_root_yields_no_entries(tmp_path):
     assert entries == []
 
 
+def test_empty_leaf_folder_is_discovered(lib_root):
+    (lib_root / "Upcoming Anime").mkdir()
+
+    entries = discover_entries(Root(path=str(lib_root), kind="completed"))
+
+    assert len(entries) == 1
+    assert entries[0].name == "Upcoming Anime"
+    assert entries[0].items == []
+    assert entries[0].available == 0
+
+
+def test_empty_parent_with_empty_leaf_discovers_only_leaf(lib_root):
+    (lib_root / "Anime Collection" / "Upcoming Anime").mkdir(parents=True)
+
+    entries = discover_entries(Root(path=str(lib_root), kind="completed"))
+
+    assert [entry.name for entry in entries] == ["Upcoming Anime"]
+
+
 def test_discovery_skips_hidden_and_system_dirs(lib_root, make_files):
     make_files(
         lib_root,

@@ -534,9 +534,9 @@
         lastGroup = item.group;
       }
       var epNum = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
-      // Watched-through state is on-disk ordinal vs the watched count,
-      // independent of AniList episode numbering.
-      var rowClass = (item.index + 1) <= show.watched ? ' class="watched-row"' : "";
+      // Watched-through state uses the effective episode number (parsed episode or 1-based position).
+      var effectiveEp = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
+      var rowClass = effectiveEp <= show.watched ? ' class="watched-row"' : "";
       itemsHtml += "<tr" + rowClass + ' data-index="' + item.index + '">' +
         '<td class="num">' + esc(epNum) + "</td>" +
         "<td>" + esc(item.label) + (item.kind === "disc" ? ' <span class="muted mono">[disc]</span>' : "") + "</td>" +
@@ -741,9 +741,9 @@
       var item = (show.items || [])[idx];
       var watchBtn = $(".ep-watch", row);
       if (watchBtn) watchBtn.onclick = function () {
-        // Watched-through is an on-disk ordinal count (index+1 items),
-        // not the AniList episode number shown in the # column.
-        setWatched(idx + 1);
+        // Effective cutoff: parsed episode number when available, else 1-based position.
+        var effectiveEp = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
+        setWatched(effectiveEp);
       };
       var playBtn = $(".ep-play", row);
       if (playBtn) playBtn.onclick = function () {

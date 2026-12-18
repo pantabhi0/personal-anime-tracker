@@ -329,7 +329,9 @@ def _directly_contains_playable(directory: Path) -> bool:
     return False
 
 
-def _entry_dirs_under(directory: Path, ancestors: frozenset[Path]) -> list[Path]:
+def _entry_dirs_under(
+    directory: Path, ancestors: frozenset[Path], *, include_self: bool = False
+) -> list[Path]:
     found: list[Path] = []
     child_dirs: list[Path] = []
     for child in _list_dir(directory):
@@ -349,7 +351,9 @@ def _entry_dirs_under(directory: Path, ancestors: frozenset[Path]) -> list[Path]
         if _directly_contains_playable(child):
             found.append(child)
         else:
-            found.extend(_entry_dirs_under(child, next_ancestors))
+            found.extend(_entry_dirs_under(child, next_ancestors, include_self=True))
+    if include_self and not child_dirs:
+        found.append(directory)
     return found
 
 
