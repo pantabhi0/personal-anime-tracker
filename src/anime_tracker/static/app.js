@@ -784,6 +784,7 @@
   // ---------- deleting episodes ----------
   function tickKey(item) { return JSON.stringify([item.group, item.label]); }
   function watchedItems(show) {
+    if (!show.watched) return []; // an episode numbered 0 is not watched yet
     return (show.items || []).filter(function (i) { return i.deletable && i.number <= show.watched; });
   }
   function tickedItems(show) {
@@ -886,7 +887,9 @@
     };
     sync();
     openOverlay("#delete-dialog");
-    $("#delete-cancel", body).focus(); // keep Enter off the button behind
+    body.scrollTop = 0; // reused between openings; only settable once shown
+    // Keep Enter off the button behind, without scrolling down to Cancel.
+    $("#delete-cancel", body).focus({ preventScroll: true });
   }
 
   // ---------- selection / keyboard ----------
@@ -916,10 +919,13 @@
   function isTypingTarget(el) {
     if (!el) return false;
     var tag = (el.tagName || "").toLowerCase();
+    if (tag === "input" && el.type === "checkbox") return false;
     return tag === "input" || tag === "textarea" || tag === "select" || el.isContentEditable;
   }
 
   document.addEventListener("keydown", function (ev) {
+    // The delete dialog holds a list made from the current watched count.
+    if (!$("#delete-dialog").hidden && ev.key !== "Escape") return;
     var typing = isTypingTarget(document.activeElement);
     if (ev.key === "Escape") {
       if (closeTopDialog()) { ev.preventDefault(); return; }
