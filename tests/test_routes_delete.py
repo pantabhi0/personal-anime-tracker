@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -492,3 +493,187 @@ def test_delete_and_move_hold_the_delete_lock(library, other_root, monkeypatch):
 
     assert held == [("move", True), ("migrate_entry", True)]
     assert not services.delete_lock.locked()
+
+
+def trash_of(http):
+    resp = http.get("/api/trash")
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()
+
+
+def empty(http):
+    resp = http.post("/api/trash/empty", json={"confirm": True})
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()
+
+
+def emptied_flags(http):
+    return {r.label: r.emptied for r in services_of(http).deletions.records()}
+
+
+def trashed_two(library):
+    """A 3-episode show, 5 bytes each, with the first two deleted."""
+    http, key = library(*episodes(1, 2, 3), content=b"12345")
+    delete_labels(http, key, "Show - 01.mkv", "Show - 02.mkv")
+    return http, key
+
+
+def test_empty_removes_only_app_files(library, tmp_path):
+    http, _key = trashed_two(library)
+    other = tmp_path / "Trash" / "files" / "Show - 01 9.mkv"
+    other.write_bytes(b"12345")
+    other_info = tmp_path / "Trash" / "info" / "Show - 01 9.mkv.trashinfo"
+    other_info.write_text(
+        "[Trash Info]\nPath=/x/Show%20-%2001%209.mkv\n"
+        "DeletionDate=2026-01-01T00:00:00\n"
+    )
+
+    assert trash_of(http) == {"count": 2, "size": 10}
+    assert empty(http) == {"removed": 2, "freed": 10, "left": []}
+
+    assert list((tmp_path / "Trash" / "files").iterdir()) == [other]
+    assert list((tmp_path / "Trash" / "info").iterdir()) == [other_info]
+    assert trash_of(http) == {"count": 0, "size": 0}
+    assert emptied_flags(http) == {"Show - 01.mkv": True, "Show - 02.mkv": True}
+    assert empty(http) == {"removed": 0, "freed": 0, "left": []}
+
+
+def test_counts_stay_right_after_emptying(library):
+    http, key = trashed_two(library)
+    before = entry_of(http, key)
+
+    empty(http)
+    services_of(http).invalidate()
+
+    assert before["known"] == 3
+    assert entry_of(http, key) == before
+
+
+def test_unidentified_copy_is_left_and_reported(library, tmp_path):
+    http, key = library(*episodes(1), content=b"12345")
+    delete_labels(http, key, "Show - 01.mkv")
+    copy = tmp_path / "Trash" / "files" / "Show - 01.mkv"
+    copy.write_bytes(b"something else")
+
+    assert trash_of(http) == {"count": 0, "size": 0}
+    assert empty(http) == {"removed": 0, "freed": 0, "left": ["Show - 01.mkv"]}
+
+    assert copy.read_bytes() == b"something else"
+    assert emptied_flags(http) == {"Show - 01.mkv": False}
+
+
+def test_already_emptied_elsewhere_is_silent(library, tmp_path):
+    http, _key = trashed_two(library)
+    for folder in ("files", "info"):
+        for path in (tmp_path / "Trash" / folder).iterdir():
+            path.unlink()
+
+    assert trash_of(http) == {"count": 0, "size": 0}
+    assert empty(http) == {"removed": 0, "freed": 0, "left": []}
+    # Not marked: the drive may only be unplugged.
+    assert emptied_flags(http) == {"Show - 01.mkv": False, "Show - 02.mkv": False}
+
+
+def test_reused_trash_name_counts_once(library, root, tmp_path):
+    http, key = library(*episodes(1), content=b"12345")
+    delete_labels(http, key, "Show - 01.mkv")
+    for folder in ("files", "info"):
+        for path in (tmp_path / "Trash" / folder).iterdir():
+            path.unlink()
+    (root / "Show" / "Show - 01.mkv").write_bytes(b"1234567")
+    delete_labels(http, key, "Show - 01.mkv")
+
+    assert trash_of(http) == {"count": 1, "size": 7}
+    assert empty(http) == {"removed": 1, "freed": 7, "left": []}
+
+
+def test_records_sharing_a_copy_are_removed_once(library):
+    http, key = library(*episodes(1), content=b"12345")
+    delete_labels(http, key, "Show - 01.mkv")
+    store = services_of(http).deletions
+    (record,) = store.records()
+    store.add(replace(record, id="twin"))
+
+    assert trash_of(http) == {"count": 1, "size": 5}
+    assert empty(http) == {"removed": 1, "freed": 5, "left": []}
+    assert [r.emptied for r in store.records()] == [True, True]
+
+
+@pytest.mark.parametrize("failure_mode", [False, OSError(5, "I/O error", "/secret")])
+def test_one_failed_purge_does_not_stop_the_others(
+    library, monkeypatch, failure_mode
+):
+    http, _key = trashed_two(library)
+    trash = services_of(http).trash
+    real_purge = trash.purge
+
+    def purge(copy):
+        if not copy.trashed_path.endswith("Show - 01.mkv"):
+            return real_purge(copy)
+        if isinstance(failure_mode, Exception):
+            raise failure_mode
+        return failure_mode
+
+    monkeypatch.setattr(trash, "purge", purge)
+
+    assert empty(http) == {"removed": 1, "freed": 5, "left": ["Show - 01.mkv"]}
+    assert emptied_flags(http) == {"Show - 01.mkv": False, "Show - 02.mkv": True}
+
+
+def test_unsaved_emptied_mark_still_counts_as_removed(
+    library, tmp_path, monkeypatch
+):
+    http, _key = trashed_two(library)
+
+    def mark_emptied(ids):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(services_of(http).deletions, "mark_emptied", mark_emptied)
+
+    assert empty(http) == {"removed": 2, "freed": 10, "left": []}
+    assert list((tmp_path / "Trash" / "files").iterdir()) == []
+    assert trash_of(http) == {"count": 0, "size": 0}
+
+
+def test_each_copy_is_marked_as_soon_as_it_is_purged(library, monkeypatch):
+    http, _key = trashed_two(library)
+    services = services_of(http)
+    calls = []
+
+    def spy(target, name):
+        real = getattr(target, name)
+
+        def wrapper(arg):
+            calls.append((name, services.delete_lock.locked()))
+            return real(arg)
+
+        monkeypatch.setattr(target, name, wrapper)
+
+    spy(services.trash, "purge")
+    spy(services.deletions, "mark_emptied")
+
+    empty(http)
+
+    assert calls == [("purge", True), ("mark_emptied", True)] * 2
+    assert not services.delete_lock.locked()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"json": {}},
+        {"json": {"confirm": "true"}},
+        {"json": {"confirm": 1}},
+        {"data": '{"confirm": true}', "content_type": "text/plain"},
+    ],
+)
+def test_empty_needs_json_confirmation(library, tmp_path, kwargs):
+    http, key = library(*episodes(1))
+    delete_labels(http, key, "Show - 01.mkv")
+
+    resp = http.post("/api/trash/empty", **kwargs)
+
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]
+    assert (tmp_path / "Trash" / "files" / "Show - 01.mkv").is_file()
