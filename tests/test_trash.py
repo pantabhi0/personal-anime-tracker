@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -161,3 +162,23 @@ def test_failed_purge_keeps_info(home, tmp_path, monkeypatch):
     monkeypatch.setattr("anime_tracker.trash.os.unlink", boom)
     assert home.purge(copy) is False
     assert Path(copy.info_path).exists()
+
+
+@pytest.mark.parametrize("name, ending", [
+    ("あ" * 83 + ".mkv", ".mkv"),  # 253 bytes
+    ("a" * 251 + ".mkv", ".mkv"),  # 255 bytes, the file system's limit
+    ("ep." + "あ" * 84, "あ"),  # suffix too long to keep
+])
+def test_long_names_are_shortened_inside_the_trash(home, tmp_path, name, ending):
+    sources = [tmp_path / folder / name for folder in ("a", "b")]
+    copies = [home.move(make(source)) for source in sources]
+    assert copies[0].trashed_path != copies[1].trashed_path
+    for source, copy in zip(sources, copies):
+        trashed, info = Path(copy.trashed_path), Path(copy.info_path)
+        assert info.name == f"{trashed.name}.trashinfo"
+        assert len(info.name.encode()) <= 255
+        assert trashed.name.removesuffix(" 2").endswith(ending)
+        assert f"Path={quote(str(source))}" in info.read_text().splitlines()
+        assert home.status(copy) == "present"
+    assert " 2" in Path(copies[1].trashed_path).name
+    assert all(home.purge(copy) for copy in copies)

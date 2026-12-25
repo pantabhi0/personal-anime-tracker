@@ -27,6 +27,10 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
+# A trashed name must leave room for ".trashinfo" within the usual
+# 255-byte file name limit.
+_MAX_NAME_BYTES = 255 - len(".trashinfo")
+
 __all__ = [
     "TrashError",
     "TrashedCopy",
@@ -105,6 +109,20 @@ def _read_info(path: Path) -> tuple[str, str] | None:
     return fields["Path"], fields["DeletionDate"]
 
 
+def _fitted_name(name: str, counter: str) -> str:
+    """*name* with *counter* before the suffix, shortened to fit.
+
+    The stem is cut by whole characters and the suffix kept, unless
+    the suffix leaves no room for a stem: then the whole name is cut.
+    """
+    stem, suffix = Path(name).stem, Path(name).suffix
+    if len(os.fsencode(name[:1] + counter + suffix)) > _MAX_NAME_BYTES:
+        stem, suffix = name, ""
+    while len(os.fsencode(stem + counter + suffix)) > _MAX_NAME_BYTES:
+        stem = stem[:-1]
+    return stem + counter + suffix
+
+
 def _reserve_name(trash: Path, name: str) -> tuple[Path, Path, int]:
     """Claim a free name: ``(files path, info path, open info fd)``.
 
@@ -112,9 +130,9 @@ def _reserve_name(trash: Path, name: str) -> tuple[Path, Path, int]:
     name whose ``files`` entry exists is skipped too, because the later
     rename would silently overwrite it.
     """
-    stem, suffix = Path(name).stem, Path(name).suffix
-    candidate, number = name, 1
+    number = 1
     while True:
+        candidate = _fitted_name(name, f" {number}" if number > 1 else "")
         target = trash / "files" / candidate
         info = trash / "info" / f"{candidate}.trashinfo"
         if not os.path.lexists(target):
@@ -125,7 +143,6 @@ def _reserve_name(trash: Path, name: str) -> tuple[Path, Path, int]:
             else:
                 return target, info, fd
         number += 1
-        candidate = f"{stem} {number}{suffix}"
 
 
 def _unlink_quietly(path: Path) -> None:
