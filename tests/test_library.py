@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -454,10 +455,11 @@ def test_find_entry_by_path_outside_all_roots(lib_root, make_files, tmp_path):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_tied_names_are_numbered_in_listed_order(lib_root, make_files, monkeypatch, reverse):
+    # Windows cannot hold names that differ only in case.
+    case_pair = ["Movie.mkv"] if os.name == "nt" else ["Movie.mkv", "movie.mkv"]
     make_files(
         lib_root,
-        "Show/Movie.mkv",
-        "Show/movie.mkv",
+        *(f"Show/{name}" for name in case_pair),
         "Show/Part 1 end.mkv",
         "Show/Part 01 end.mkv",
         "Show/S2/a.mkv",
@@ -472,13 +474,14 @@ def test_tied_names_are_numbered_in_listed_order(lib_root, make_files, monkeypat
     )
     items = collect_entry_items(lib_root / "Show")
     assert [i.label for i in items] == [
-        "Movie.mkv", "movie.mkv", "Part 01 end.mkv", "Part 1 end.mkv",
+        *case_pair, "Part 01 end.mkv", "Part 1 end.mkv",
         "b.mkv", "d.mkv", "a.mkv", "c.mkv",
     ]
-    assert library.number_items(items, []) == list(range(1, 9))
+    numbers = list(range(1, len(items) + 1))
+    assert library.number_items(items, []) == numbers
     for gone in range(len(items)):
         rest = items[:gone] + items[gone + 1:]
-        expected = [n for n in range(1, 9) if n != gone + 1]
+        expected = [n for n in numbers if n != gone + 1]
         assert library.number_items(rest, [items[gone]]) == expected
 
 

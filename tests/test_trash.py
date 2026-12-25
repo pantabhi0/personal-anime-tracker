@@ -1,5 +1,7 @@
 import ctypes
 import os
+import shutil
+import stat
 import struct
 from dataclasses import replace
 from datetime import datetime
@@ -47,7 +49,7 @@ def test_move_to_home_trash(home, tmp_path):
     assert Path(copy.trashed_path) == tmp_path / "Trash" / "files" / "Show - 01.mkv"
     assert Path(copy.info_path).read_text().splitlines() == [
         "[Trash Info]",
-        f"Path={str(src).replace(' ', '%20')}",
+        f"Path={quote(str(src))}",
         "DeletionDate=2026-12-25T18:30:00",
     ]
     assert copy.size == 5
@@ -58,7 +60,8 @@ def test_other_drive_uses_its_own_trash_with_relative_path(drive):
     top, trash = drive
     copy = trash.move(make(top / "Anime" / "ep.mkv"))
     assert Path(copy.trashed_path) == top / ".Trash-1000" / "files" / "ep.mkv"
-    assert "Path=Anime/ep.mkv" in Path(copy.info_path).read_text()
+    relative = quote(str(Path("Anime", "ep.mkv")))  # "\\" is encoded on Windows
+    assert f"Path={relative}" in Path(copy.info_path).read_text()
 
 
 def test_awkward_and_colliding_names(home, tmp_path):
@@ -110,7 +113,10 @@ def test_name_reused_by_another_file_is_gone(home, tmp_path):
 
 
 @pytest.mark.parametrize("mode, expected", [
-    (0o1777, Path(".Trash") / "1000"),
+    pytest.param(
+        0o1777, Path(".Trash") / "1000",
+        marks=pytest.mark.skipif(os.name == "nt", reason="Windows has no sticky bit"),
+    ),
     (0o777, Path(".Trash-1000")),
 ])
 def test_shared_trash_is_used_only_with_sticky_bit(drive, mode, expected):
@@ -121,6 +127,7 @@ def test_shared_trash_is_used_only_with_sticky_bit(drive, mode, expected):
     assert Path(copy.trashed_path) == top / expected / "files" / "ep.mkv"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no sticky bit or mode bits")
 def test_symlinked_shared_trash_is_refused(drive, tmp_path):
     top, trash = drive
     (tmp_path / "elsewhere").mkdir()
@@ -178,7 +185,12 @@ def test_failed_purge_keeps_info(home, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name, ending", [
     ("あ" * 83 + ".mkv", ".mkv"),  # 253 bytes
-    ("a" * 251 + ".mkv", ".mkv"),  # 255 bytes, the file system's limit
+    pytest.param(  # 255 bytes, the file system's limit
+        "a" * 251 + ".mkv", ".mkv",
+        marks=pytest.mark.skipif(
+            os.name == "nt", reason="the path is over 260 characters on Windows"
+        ),
+    ),
     ("ep." + "あ" * 84, "あ"),  # suffix too long to keep
 ])
 def test_long_names_are_shortened_inside_the_trash(home, tmp_path, name, ending):
@@ -471,6 +483,7 @@ def refusal(tmp_path, item: Path) -> str:
     return str(err.value)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot create a name ending in a dot or space")
 @pytest.mark.parametrize("item", [
     "Gintama./ep.mkv",  # parent folder
     "Show /ep.mkv",
@@ -483,6 +496,7 @@ def test_windows_refuses_trailing_dot_or_space(tmp_path, item):
     assert "ends in a dot or a space" in refusal(tmp_path, target)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot create a name ending in a dot or space")
 @pytest.mark.parametrize("child", ["Gintama./ep.mkv", "Show /ep.mkv", "a/ep.", "a/ep "])
 def test_windows_refuses_folder_holding_such_a_name(tmp_path, child):
     make(tmp_path / "lib" / "Show" / child)
@@ -505,6 +519,7 @@ def disc_with_child_of_length(tmp_path, length: int) -> Path:
     return disc
 
 
+@pytest.mark.skipif(os.name == "nt", reason="cannot create paths over 260 characters on Windows")
 @pytest.mark.parametrize("length", [260, 261])
 def test_windows_refuses_folder_with_a_long_path_inside(tmp_path, length):
     disc = disc_with_child_of_length(tmp_path, length)
@@ -513,9 +528,10 @@ def test_windows_refuses_folder_with_a_long_path_inside(tmp_path, length):
 
 def test_windows_accepts_folder_whose_longest_path_is_259(tmp_path):
     disc = disc_with_child_of_length(tmp_path, 259)
-    folder, recycle = fake_bin(tmp_path)
-    trash = windows(folder, recycle)
-    assert trash.status(trash.move(disc)) == "present"
+    # A recycle that only removes: a bin's longer paths would pass 260.
+    trash = windows(tmp_path / "bin", shutil.rmtree)
+    assert trash.move(disc).size == 5
+    assert not disc.exists()
 
 
 def test_windows_refuses_folder_that_cannot_be_read_completely(tmp_path, monkeypatch):
@@ -576,12 +592,13 @@ def test_folder_with_a_read_only_file_is_purged_whole(tmp_path, monkeypatch):
 
 def test_making_writable_never_touches_a_symlink_target(tmp_path):
     target = make(tmp_path / "real.mkv")
-    target.chmod(0o400)
+    target.chmod(stat.S_IREAD)  # read-only on every system
+    read_only = target.stat().st_mode
     (tmp_path / "link.mkv").symlink_to(target)
     trash_module._make_writable(str(tmp_path / "link.mkv"))
-    assert target.stat().st_mode & 0o777 == 0o400
+    assert target.stat().st_mode == read_only
     trash_module._make_writable(str(target))
-    assert target.stat().st_mode & 0o777 == 0o600
+    assert target.stat().st_mode & stat.S_IWRITE
 
 
 def test_both_trashes_share_the_status_check(tmp_path, monkeypatch):
@@ -695,6 +712,7 @@ def nest(path: Path, depth: int = 1200) -> list[Path]:
     return folders
 
 
+@pytest.mark.skipif(os.name == "nt", reason="cannot create paths over 260 characters on Windows")
 def test_over_deep_folder_is_unknown(home, tmp_path):
     copy = home.move(make(tmp_path / "lib" / "ep.mkv"))
     Path(copy.trashed_path).unlink()

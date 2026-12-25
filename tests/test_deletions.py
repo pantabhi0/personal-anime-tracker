@@ -377,6 +377,7 @@ def test_siblings_round_trip_and_default_to_empty(tmp_path, item):
 
 def test_name_that_is_not_utf8_round_trips(tmp_path, item):
     store = DeletionStore(tmp_path / "deletions.json")
-    record = rec(item(os.fsdecode(b"ep\xff 01.mkv"), 1))
+    # How a byte that is not UTF-8 reads on Linux; no file is made.
+    record = rec(item("ep\udcff 01.mkv", 1))
     store.add(record)
     assert store.records() == [record]

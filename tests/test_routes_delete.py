@@ -430,6 +430,7 @@ def test_repeated_items_are_handled_once(library):
     assert len(services_of(http).deletions.records()) == 1
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows names cannot hold bytes that are not UTF-8")
 def test_file_name_that_is_not_utf8(library):
     name = os.fsdecode(b"ep\xff 01.mkv")
     http, key = library(f"Show/{name}")
@@ -565,7 +566,12 @@ def test_clean_move_has_no_warning(library, other_root):
     assert set(resp.get_json()) == {"ok", "key"}
 
 
-@pytest.mark.parametrize("content", [b"{bad", b"\xff\xfe", b"[" * 100_000])
+# Short ids: Windows limits the size of the variable pytest puts them in.
+@pytest.mark.parametrize(
+    "content",
+    [b"{bad", b"\xff\xfe", b"[" * 100_000],
+    ids=["bad-json", "not-utf8", "too-deep"],
+)
 def test_move_with_damaged_metadata_keeps_the_numbers(library, other_root, content):
     http, key = unnumbered_with_two_deleted(library)
     services_of(http).meta_path.write_bytes(content)
@@ -878,6 +884,7 @@ def test_edited_record_cannot_delete_another_file(
         assert victim.read_bytes() == b"12345"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="cannot create paths over 260 characters on Windows")
 def test_over_deep_copy_does_not_break_the_routes(library, tmp_path):
     http, _key = trashed_two(library)
     copy = tmp_path / "Trash" / "files" / "Show - 01.mkv"
