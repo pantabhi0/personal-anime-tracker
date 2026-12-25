@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import time
 
 import pytest
@@ -14,6 +15,11 @@ from test_server import FakeClient, RecordingLauncher, meta
 CHANGED = "This file changed since the page loaded. Refresh and try again."
 DISC = "This show folder is itself a disc. Delete it from your file manager."
 UNSAVED = "Moved to the trash, but the app could not save its record of it."
+STOPPED = "Not deleted, because the app could not save its record of deleted episodes."
+LINKED = (
+    "This episode is in a linked folder outside this show. "
+    "Delete it from your file manager."
+)
 
 
 @pytest.fixture()
@@ -97,6 +103,10 @@ def watch(http, key, count):
     resp = http.post("/api/watched", json={"key": key, "count": count})
     assert resp.status_code == 200, resp.get_json()
     return resp.get_json()
+
+
+def failure(label, error, group="."):
+    return {"group": group, "label": label, "error": error}
 
 
 def episodes(*numbers, show="Show"):
@@ -190,7 +200,7 @@ def test_changed_size_is_refused(library, root):
 
     assert body == {
         "deleted": [],
-        "failed": [{"label": "Show - 01.mkv", "error": CHANGED}],
+        "failed": [failure("Show - 01.mkv", CHANGED)],
     }
     assert (root / "Show" / "Show - 01.mkv").is_file()
 
@@ -212,32 +222,132 @@ def test_partial_failure_reports_both(library, root, monkeypatch):
     ).get_json()
 
     assert [i["label"] for i in body["deleted"]] == ["Show - 02.mkv"]
-    assert body["failed"] == [
-        {"label": "Show - 01.mkv", "error": "No trash on this drive."}
-    ]
+    assert body["failed"] == [failure("Show - 01.mkv", "No trash on this drive.")]
     assert (root / "Show" / "Show - 01.mkv").is_file()
     assert entry_of(http, key)["known"] == 2
 
 
-def test_unsaved_record_is_reported_and_others_continue(library, monkeypatch):
-    http, key = library(*episodes(1, 2))
+def test_unsaved_record_stops_the_batch(library, root, tmp_path, monkeypatch):
+    http, key = library(*episodes(1, 2, 3))
     store = services_of(http).deletions
-    real_add = store.add
 
     def add(record):
-        if record.label == "Show - 01.mkv":
-            raise OSError(28, "No space left on device", "/secret/path")
-        real_add(record)
+        raise OSError(28, "No space left on device", "/secret/path")
 
     monkeypatch.setattr(store, "add", add)
+    labels = [f"Show - {n:02d}.mkv" for n in (1, 2, 3)]
 
-    body = delete(
-        http, key, picked(http, key, "Show - 01.mkv", "Show - 02.mkv")
-    ).get_json()
+    body = delete(http, key, picked(http, key, *labels)).get_json()
 
-    assert [i["label"] for i in body["deleted"]] == ["Show - 02.mkv"]
-    assert body["failed"] == [{"label": "Show - 01.mkv", "error": UNSAVED}]
-    assert [r.label for r in store.records()] == ["Show - 02.mkv"]
+    assert body == {
+        "deleted": [],
+        "failed": [
+            failure(labels[0], UNSAVED),
+            failure(labels[1], STOPPED),
+            failure(labels[2], STOPPED),
+        ],
+    }
+    assert [p.name for p in (tmp_path / "Trash" / "files").iterdir()] == [labels[0]]
+    assert (root / "Show" / labels[1]).is_file()
+    assert (root / "Show" / labels[2]).is_file()
+
+
+def test_failed_rows_name_their_group(library):
+    http, key = library("Show/Season 1/01.mkv", "Show/Season 2/01.mkv")
+    items = [
+        {"group": group, "label": "01.mkv", "size": 9}
+        for group in ("Season 1", "Season 2")
+    ]
+
+    body = delete(http, key, items).get_json()
+
+    assert body["failed"] == [
+        failure("01.mkv", CHANGED, "Season 1"),
+        failure("01.mkv", CHANGED, "Season 2"),
+    ]
+
+
+def link(path, target):
+    try:
+        os.symlink(target, path, target_is_directory=target.is_dir())
+    except OSError:
+        pytest.skip("symlinks are not available")
+
+
+def test_file_in_a_folder_linked_from_another_show_is_kept(http, root):
+    for name in ("A", "B"):
+        (root / name).mkdir()
+        (root / name / f"{name} - 01.mkv").touch()
+    link(root / "A" / "linkB", root / "B")
+    add_root(http, root)
+    keys = {e["name"]: e["key"] for e in entries_of(http)}
+    before = entry_of(http, keys["B"])
+    deletable = {
+        i["label"]: i["deletable"] for i in show_of(http, keys["A"])["items"]
+    }
+    assert deletable == {"A - 01.mkv": True, "B - 01.mkv": False}
+
+    body = delete(http, keys["A"], picked(http, keys["A"], "B - 01.mkv")).get_json()
+
+    assert body == {
+        "deleted": [],
+        "failed": [failure("B - 01.mkv", LINKED, "linkB")],
+    }
+    assert (root / "B" / "B - 01.mkv").is_file()
+    assert entry_of(http, keys["B"]) == before
+    assert services_of(http).deletions.records() == []
+
+
+def test_link_that_stays_inside_the_show_is_deletable(library, root):
+    (root / "Show" / "real").mkdir(parents=True)
+    (root / "Show" / "real" / "extra.mkv").touch()
+    link(root / "Show" / "alias", root / "Show" / "real")
+    http, key = library("Show/Show - 01.mkv")
+    items = [i for i in show_of(http, key)["items"] if i["group"] == "alias"]
+    assert [i["deletable"] for i in items] == [True]
+
+    body = delete(http, key, items).get_json()
+
+    assert body["failed"] == []
+    assert not (root / "Show" / "real" / "extra.mkv").exists()
+
+
+def test_linked_file_directly_in_the_show_moves_only_the_link(
+    library, root, tmp_path
+):
+    target = tmp_path / "elsewhere.mkv"
+    target.touch()
+    (root / "Show").mkdir()
+    link(root / "Show" / "Show - 02.mkv", target)
+    http, key = library("Show/Show - 01.mkv")
+
+    delete_labels(http, key, "Show - 02.mkv")
+
+    assert target.is_file()
+    assert not os.path.lexists(root / "Show" / "Show - 02.mkv")
+
+
+def test_root_reached_through_a_link_allows_deletion(http, root, tmp_path):
+    (root / "Show" / "Season 1").mkdir(parents=True)
+    (root / "Show" / "Show - 01.mkv").touch()
+    (root / "Show" / "Season 1" / "Show - 02.mkv").touch()
+    link(tmp_path / "Link", root)
+    add_root(http, tmp_path / "Link")
+    key = entries_of(http)[0]["key"]
+
+    delete_labels(http, key, "Show - 01.mkv", "Show - 02.mkv")
+
+    assert not (root / "Show" / "Show - 01.mkv").exists()
+    assert not (root / "Show" / "Season 1" / "Show - 02.mkv").exists()
+
+
+def test_item_whose_folder_cannot_be_resolved_is_not_deletable(library, root):
+    http, key = library("Show/Show - 01.mkv", "Show/Season 1/Show - 02.mkv")
+    assert [i["deletable"] for i in show_of(http, key)["items"]] == [True, True]
+
+    shutil.rmtree(root / "Show" / "Season 1")  # the scan is still cached
+
+    assert [i["deletable"] for i in show_of(http, key)["items"]] == [True, False]
 
 
 def test_repeated_items_are_handled_once(library):
@@ -270,7 +380,7 @@ def test_entry_that_is_a_disc_cannot_be_deleted(http, root, make_bdmv):
 
     body = delete(http, key, picked(http, key, "Movie")).get_json()
 
-    assert body == {"deleted": [], "failed": [{"label": "Movie", "error": DISC}]}
+    assert body == {"deleted": [], "failed": [failure("Movie", DISC)]}
     assert (root / "Movie" / "BDMV").is_dir()
 
 
@@ -318,7 +428,7 @@ def test_path_like_labels_match_nothing(library, root):
 
     body = delete(http, key, items).get_json()
 
-    assert body["failed"] == [{"label": "../Other/ep.mkv", "error": CHANGED}]
+    assert body["failed"] == [failure("../Other/ep.mkv", CHANGED)]
     assert (root / "Other" / "ep.mkv").is_file()
 
 

@@ -14,6 +14,7 @@ from anime_tracker.app import (
     finished_view,
     require_entry,
 )
+from anime_tracker.routes_delete import delete_refusal
 from anime_tracker import __version__
 
 
@@ -65,8 +66,7 @@ def register(app, services: TrackerServices) -> None:
                 "size": item.size,
                 "episode": item.episode,
                 "number": numbers[i],
-                # The show folder itself (a disc) is never deleted here.
-                "deletable": item.path != entry.path,
+                "deletable": delete_refusal(entry, item) is None,
             }
             for i, item in enumerate(entry.items)
         ]
