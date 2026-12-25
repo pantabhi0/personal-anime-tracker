@@ -49,7 +49,7 @@ def anilist_id_from_url(value) -> int | None:
     text = str(value or "").strip()
     if not text:
         return None
-    if text.isdigit():
+    if text.isdecimal():
         number = int(text)
         return number if number > 0 else None
     match = _ANILIST_ANIME_RE.search(text)

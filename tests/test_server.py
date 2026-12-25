@@ -445,6 +445,7 @@ def test_anilist_id_from_url_helper():
     assert metadata.anilist_id_from_url(None) is None
     assert metadata.anilist_id_from_url(0) is None
     assert metadata.anilist_id_from_url(True) is None
+    assert metadata.anilist_id_from_url("²") is None
 
 
 # ---------------------------------------------------------------------------

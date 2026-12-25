@@ -450,3 +450,10 @@ def test_find_entry_by_path_outside_all_roots(lib_root, make_files, tmp_path):
     roots = [Root(path=str(lib_root), kind="completed")]
     assert find_entry_by_path(roots, str(tmp_path / "elsewhere")) is None
     assert find_entry_by_path([], str(lib_root / "Show")) is None
+
+
+def test_superscript_digit_in_names_does_not_crash(lib_root, make_files):
+    # "²".isdigit() is True but int("²") raises.
+    make_files(lib_root, "Show²/Show 2².mkv", "Show²/Show 10.mkv", "Show²/²/Show 1.mkv", "²/ep01.mkv")
+    entries = discover_entries(Root(path=str(lib_root), kind="completed"))
+    assert sorted(e.name for e in entries) == ["Show²", "²"]
