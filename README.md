@@ -9,9 +9,11 @@ inside each show folder as the source of truth.
 
 - **Local only.** The server binds to `127.0.0.1` (your machine) — no LAN
   exposure, no account, no auth, no database.
-- **Your files stay your files.** The app never deletes episodes. Its writes
-  to your library are the `N.txt` progress markers and entry-folder moves
-  you explicitly ask for.
+- **Your files stay your files.** Episodes are deleted only when you confirm
+  it, and they go to your system trash. Only the Empty button in Settings
+  makes the app remove them permanently. Apart from that, it changes your
+  library only to write `N.txt` progress markers and to move show folders
+  when you ask.
 - **Tab-free metadata.** Covers, synopses, and totals are fetched from
   AniList and cached locally; browsing and progress tracking work offline
   once entries are cached (new matches and cover downloads need internet).
@@ -73,7 +75,8 @@ with `--port <free port>`.
 > `127.0.0.1` only and has no authentication. There is deliberately no LAN
 > mode in v1. Do not port-forward it, put it behind a public proxy, or
 > otherwise make it reachable from other machines: anyone who could reach
-> it could change your progress, settings, and move your folders.
+> it could change your progress and settings, move your folders, and delete
+> your episodes.
 
 ## First-run setup
 
@@ -122,6 +125,29 @@ Everything else (settings, favorites, history, finished log, AniList cache
 and covers, pinned matches) lives in the OS app-data directory below —
 never inside your library roots, except for `N.txt`.
 
+## Deleting episodes
+
+On a show's page you can move episodes to the trash in three ways:
+
+- **Delete** on a row: that one item.
+- **Delete selected**: the rows you have ticked.
+- **Delete watched**: everything up to your watched count. Items in
+  subfolders (OVAs, for example) start unticked, so check them first.
+
+Each one first shows the file list and total size. Your watched count does
+not change. Subtitle files are left where they are. A Blu-ray disc is deleted
+whole; if the show folder is itself a disc, or an episode sits in a linked
+folder outside the show, delete it from your file manager instead.
+
+- **Restoring:** use your file manager's Trash or Recycle Bin. A file restored
+  to its original place shows up again.
+- **Emptying:** deleting to the trash frees no space by itself. Under
+  **Settings → Deleted episodes**, **Empty…** permanently removes the
+  episodes this app deleted and leaves the rest of your trash alone. It lists
+  any it could not remove.
+- **Drives without a trash:** if a file cannot go to the trash (on Windows,
+  for example, on a network or removable drive), it is not deleted.
+
 ## Metadata (AniList)
 
 AniList is the only metadata provider in v1. Matching is automatic where
@@ -141,6 +167,7 @@ Open **Settings** in the app to change:
 - **Player** — Auto-detect, a platform preset, or a custom executable path.
 - **File manager** — Auto-detect, a platform preset, or a custom executable path.
 - **Open browser on launch** — on/off (equivalent to `--no-browser`).
+- **Deleted episodes** — how much this app has in the trash, and **Empty…**.
 - **Display names** — folder name, English title, or Romaji title.
 - **App data** — where your config and data folders live, with copy/open buttons.
 

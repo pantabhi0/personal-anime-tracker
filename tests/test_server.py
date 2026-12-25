@@ -158,6 +158,12 @@ def test_delete_dialog_mount_present(client):
     assert "#delete-dialog" in http.get("/static/app.js").get_data(as_text=True)
 
 
+def test_empty_dialog_mount_present(client):
+    http, _fake = client
+    assert 'id="empty-dialog"' in http.get("/").get_data(as_text=True)
+    assert "#empty-dialog" in http.get("/static/app.js").get_data(as_text=True)
+
+
 def test_static_style_css_served_with_mount_ids(client):
     http, _fake = client
     resp = http.get("/static/style.css")

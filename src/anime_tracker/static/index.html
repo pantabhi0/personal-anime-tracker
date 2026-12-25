@@ -47,7 +47,8 @@
         <p class="muted">Point Anime Tracker at the folders that hold your shows.
           Add as many as you like — completed series and currently-airing
           series are kept apart. Progress is stored as a small marker file
-          inside each show folder; nothing else on disk is touched.</p>
+          inside each show folder; nothing else on disk changes unless you
+          move a show or delete episodes.</p>
         <div id="setup-roots" class="added-roots"></div>
         <div id="setup-picker"></div>
         <div class="setup-actions">
@@ -79,6 +80,17 @@
         <button type="button" class="close-btn" data-close>&times;</button>
       </div>
       <div id="settings-body" class="dialog-body"></div>
+    </div>
+  </div>
+
+  <!-- Empty deleted episodes dialog: after Settings, so it stacks on top -->
+  <div id="empty-dialog" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="empty-title">
+      <div class="dialog-head">
+        <h2 id="empty-title">Empty deleted episodes</h2>
+        <button type="button" class="close-btn" data-close aria-label="Close">&times;</button>
+      </div>
+      <div id="empty-body" class="dialog-body"></div>
     </div>
   </div>
 
