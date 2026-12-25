@@ -524,20 +524,110 @@ def test_move_carries_deletion_records(library, other_root):
     assert entry_of(http, resp.get_json()["key"])["known"] == 2
 
 
-def test_move_succeeds_when_records_cannot_be_rewritten(
+RECORDS_WARNING = (
+    "Moved, but the app could not update its record of deleted episodes. "
+    "Episode numbers may be wrong, so check the list before deleting watched "
+    "episodes."
+)
+DETAILS_WARNING = (
+    "Moved, but the app could not carry over this show's details or favorite."
+)
+BOTH_WARNING = (
+    "Moved, but the app could not update its record of deleted episodes or "
+    "carry over this show's details or favorite. Episode numbers may be wrong, "
+    "so check the list before deleting watched episodes."
+)
+
+
+def unnumbered_with_two_deleted(library):
+    """Four unnumbered files, two watched and then deleted."""
+    http, key = library(*(f"Show/{n}.mkv" for n in "abcd"))
+    watch(http, key, 2)
+    delete_labels(http, key, "a.mkv", "b.mkv")
+    return http, key
+
+
+def assert_moved_with_numbers(http, resp, other_root):
+    assert resp.status_code == 200, resp.get_json()
+    key = resp.get_json()["key"]
+    assert resp.get_json()["ok"] is True
+    assert (other_root / "Show" / "c.mkv").is_file()
+    # No invalidate here: the move itself must have dropped the cache.
+    items = show_of(http, key)["items"]
+    assert [(i["label"], i["number"]) for i in items] == [("c.mkv", 3), ("d.mkv", 4)]
+
+
+def test_clean_move_has_no_warning(library, other_root):
+    http, key = library(*episodes(1, 2))
+
+    resp = move(http, key, other_root)
+
+    assert set(resp.get_json()) == {"ok", "key"}
+
+
+@pytest.mark.parametrize("content", [b"{bad", b"\xff\xfe", b"[" * 100_000])
+def test_move_with_damaged_metadata_keeps_the_numbers(library, other_root, content):
+    http, key = unnumbered_with_two_deleted(library)
+    services_of(http).meta_path.write_bytes(content)
+
+    resp = move(http, key, other_root)
+
+    assert_moved_with_numbers(http, resp, other_root)
+    assert resp.get_json()["warning"] == DETAILS_WARNING
+
+
+def test_move_with_locked_favorites_keeps_the_numbers(
+    library, other_root, monkeypatch
+):
+    http, key = unnumbered_with_two_deleted(library)
+    assert http.post("/api/fav", json={"key": key}).status_code == 200
+    real_replace = os.replace
+
+    def replace_file(source, target):
+        if str(target).endswith("favorites.json"):
+            raise PermissionError(13, "in use", str(target))
+        return real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_file)
+
+    resp = move(http, key, other_root)
+
+    assert_moved_with_numbers(http, resp, other_root)
+    assert resp.get_json()["warning"] == DETAILS_WARNING
+
+
+def break_record_migration(http, monkeypatch):
+    def migrate_entry(old_key, new_key):
+        raise OSError(28, "No space left on device", "/secret/path")
+
+    monkeypatch.setattr(services_of(http).deletions, "migrate_entry", migrate_entry)
+
+
+def test_move_warns_when_records_cannot_be_rewritten(
     library, other_root, monkeypatch
 ):
     http, key = library(*episodes(1, 2))
-
-    def migrate_entry(old_key, new_key):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(services_of(http).deletions, "migrate_entry", migrate_entry)
+    assert http.post("/api/fav", json={"key": key}).status_code == 200
+    break_record_migration(http, monkeypatch)
 
     resp = move(http, key, other_root)
 
     assert resp.status_code == 200, resp.get_json()
-    assert (other_root / "Show").is_dir()
+    assert resp.get_json()["warning"] == RECORDS_WARNING
+    # The favorite is carried over all the same.
+    assert entry_of(http, resp.get_json()["key"])["favorite"] is True
+
+
+def test_move_warns_once_about_both_failures(library, other_root, monkeypatch):
+    http, key = library(*episodes(1, 2))
+    watch(http, key, 1)  # makes the data folder
+    services_of(http).meta_path.write_text("{bad")
+    break_record_migration(http, monkeypatch)
+
+    resp = move(http, key, other_root)
+
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["warning"] == BOTH_WARNING
 
 
 def test_delete_and_move_hold_the_delete_lock(library, other_root, monkeypatch):

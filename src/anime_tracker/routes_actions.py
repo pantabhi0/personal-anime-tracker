@@ -22,6 +22,24 @@ from anime_tracker.app import (
     require_entry,
 )
 
+# What reading or replacing a state file raises: ValueError for bad JSON or
+# text, RecursionError for JSON nested too deeply.
+_STATE_ERRORS = (OSError, ValueError, RecursionError)
+
+_RECORDS_NOT_MOVED = (
+    "Moved, but the app could not update its record of deleted episodes. "
+    "Episode numbers may be wrong, so check the list before deleting watched "
+    "episodes."
+)
+_DETAILS_NOT_MOVED = (
+    "Moved, but the app could not carry over this show's details or favorite."
+)
+_NEITHER_MOVED = (
+    "Moved, but the app could not update its record of deleted episodes or "
+    "carry over this show's details or favorite. Episode numbers may be wrong, "
+    "so check the list before deleting watched episodes."
+)
+
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
@@ -203,18 +221,44 @@ def register(app, services: TrackerServices) -> None:
             # No state migration on failure (T7 ruling).
             return error_response(str(exc), 400)
         new_key = tracking.entry_key(dest_path)
-        moves.migrate_entry_state(
-            meta_path=services.meta_path,
-            favorites_path=services.favorites_path,
-            old_key=old_key,
-            new_key=new_key,
-        )
+        # The folder has moved, so the request succeeded whatever follows.
+        warning = _carry_over(old_key, new_key)
+        reply = {"ok": True, "key": new_key}
+        if warning is not None:
+            reply["warning"] = warning
+        return jsonify(reply)
+
+    def _carry_over(old_key: str, new_key: str) -> str | None:
+        """Re-key the state of a moved entry; the warning if any was not."""
+        records_failed = details_failed = False
         try:
-            services.deletions.migrate_entry(old_key, new_key)
-        except OSError:
-            # The folder has moved, so the request succeeded regardless.
-            app.logger.warning("Could not update the deletion records after a move.")
-        services.invalidate()
-        return jsonify({"ok": True, "key": new_key})
+            # First: without them, deleted episodes renumber the others.
+            try:
+                services.deletions.migrate_entry(old_key, new_key)
+            except _STATE_ERRORS:
+                records_failed = True
+                app.logger.warning(
+                    "Could not update the deletion records after a move.",
+                    exc_info=True,
+                )
+            try:
+                moves.migrate_entry_state(
+                    meta_path=services.meta_path,
+                    favorites_path=services.favorites_path,
+                    old_key=old_key,
+                    new_key=new_key,
+                )
+            except _STATE_ERRORS:
+                details_failed = True
+                app.logger.warning(
+                    "Could not carry over details after a move.", exc_info=True
+                )
+        finally:
+            services.invalidate()
+        if records_failed and details_failed:
+            return _NEITHER_MOVED
+        if records_failed:
+            return _RECORDS_NOT_MOVED
+        return _DETAILS_NOT_MOVED if details_failed else None
 
     app.register_blueprint(bp)

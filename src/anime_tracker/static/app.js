@@ -1411,7 +1411,7 @@
           closeOverlay("#move-dialog");
           state.detailKey = r.key;
           state.selectedKey = r.key;
-          toast("Moved.");
+          toast(r.warning || "Moved.", !!r.warning);
           loadLibrary().then(function () { return refreshDetail(); });
         })
         .catch(function (err) {
