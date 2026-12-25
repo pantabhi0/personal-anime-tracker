@@ -152,6 +152,12 @@ def test_static_app_js_served_with_mount_ids(client):
         assert mount_id in body
 
 
+def test_delete_dialog_mount_present(client):
+    http, _fake = client
+    assert 'id="delete-dialog"' in http.get("/").get_data(as_text=True)
+    assert "#delete-dialog" in http.get("/static/app.js").get_data(as_text=True)
+
+
 def test_static_style_css_served_with_mount_ids(client):
     http, _fake = client
     resp = http.get("/static/style.css")

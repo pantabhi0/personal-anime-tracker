@@ -128,6 +128,7 @@
     selectedKey: null, // keyboard selection in the grid
     detailKey: null,
     detail: null,
+    deleteTicks: {}, // tickKey(item) -> true, for the open show only
     version: null,
     setupRoots: [], // roots added during the setup wizard
     pickerContext: null, // {onAdd(root), container} while a picker is mounted
@@ -248,7 +249,7 @@
       return matchesQuery(e);
     });
     var dir = state.sortDir;
-    function totalOf(e) { return e.total !== null && e.total !== undefined ? e.total : e.available; }
+    function totalOf(e) { return progressOf(e).total; }
     var comparators = {
       "title": function (a, b) {
         return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
@@ -283,7 +284,7 @@
 
   // ---------- library rendering ----------
   function progressOf(e) {
-    var total = e.total !== null && e.total !== undefined ? e.total : e.available;
+    var total = e.total !== null && e.total !== undefined ? e.total : e.known;
     return { watched: e.watched, total: total };
   }
 
@@ -300,7 +301,7 @@
       if (released >= 1) {
         var downloaded =
           e.latest_downloaded === null || e.latest_downloaded === undefined
-            ? e.available
+            ? e.known
             : e.latest_downloaded;
         parts.push("⬇ " + downloaded + "/" + released);
       }
@@ -462,10 +463,12 @@
   function openDetail(key) {
     state.detailKey = key;
     state.selectedKey = key;
+    state.deleteTicks = {};
     showView("detail");
     loadDetail(key)
       .then(function () { window.scrollTo(0, 0); })
       .catch(function (err) {
+        if (state.detailKey !== key) return;
         state.detailKey = null;
         showView(state.roots.length ? "library" : "setup");
         renderLibrary();
@@ -474,8 +477,10 @@
   }
 
   function refreshDetail(scroll) {
-    if (!state.detailKey) return Promise.resolve();
-    return loadDetail(state.detailKey).catch(function () {
+    var key = state.detailKey;
+    if (!key) return Promise.resolve();
+    return loadDetail(key).catch(function () {
+      if (state.detailKey !== key) return;
       state.detailKey = null;
       state.detail = null;
       if (state.roots.length) { showView("library"); renderLibrary(); }
@@ -484,6 +489,7 @@
 
   function loadDetail(key) {
     return api("/api/show?key=" + encodeURIComponent(key)).then(function (show) {
+      if (state.detailKey !== key) return null; // another view took over
       state.detail = show;
       state.detailKey = show.key;
       syncNameModeFrom(show);
@@ -530,26 +536,27 @@
     var lastGroup = null;
     (show.items || []).forEach(function (item) {
       if (item.group && item.group !== lastGroup) {
-        itemsHtml += '<tr class="group-row"><td colspan="5">' + esc(item.group) + "</td></tr>";
+        itemsHtml += '<tr class="group-row"><td colspan="6">' + esc(item.group) + "</td></tr>";
         lastGroup = item.group;
       }
-      var epNum = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
-      // Watched-through state uses the effective episode number (parsed episode or 1-based position).
-      var effectiveEp = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
-      var rowClass = effectiveEp <= show.watched ? ' class="watched-row"' : "";
+      var rowClass = item.number <= show.watched ? ' class="watched-row"' : "";
+      var noDelete = item.deletable ? "" : " disabled";
+      var ticked = item.deletable && state.deleteTicks[tickKey(item)] ? " checked" : "";
       itemsHtml += "<tr" + rowClass + ' data-index="' + item.index + '">' +
-        '<td class="num">' + esc(epNum) + "</td>" +
+        '<td><input type="checkbox" class="ep-tick" aria-label="' + esc("Select " + item.label) + '"' + ticked + noDelete + "></td>" +
+        '<td class="num">' + esc(item.number) + "</td>" +
         "<td>" + esc(item.label) + (item.kind === "disc" ? ' <span class="muted mono">[disc]</span>' : "") + "</td>" +
         '<td class="num">' + esc(fmtSize(item.size)) + "</td>" +
         '<td class="num mono">' + esc(item.kind || "") + "</td>" +
         '<td class="row-actions">' +
           '<button type="button" class="ep-watch" title="Watched through here">✓</button> ' +
           '<button type="button" class="ep-play">Play</button> ' +
-          '<button type="button" class="ep-reveal">Reveal</button>' +
+          '<button type="button" class="ep-reveal">Reveal</button> ' +
+          '<button type="button" class="ep-delete"' + noDelete + ">Delete</button>" +
         "</td></tr>";
     });
     if (!(show.items || []).length) {
-      itemsHtml = '<tr><td colspan="5" class="muted">No playable items found in this folder.</td></tr>';
+      itemsHtml = '<tr><td colspan="6" class="muted">No playable items found in this folder.</td></tr>';
     }
 
     var historyHtml = (show.history || []).map(function (rec) {
@@ -607,9 +614,13 @@
         '<button type="button" id="nyaa-link">Nyaa</button>' +
       "</div>" +
       '<div class="detail-grid">' +
-        '<section class="episodes"><h3>EPISODES</h3>' +
+        '<section class="episodes">' +
+          '<div class="ep-head"><h3>EPISODES</h3>' +
+            '<button type="button" id="delete-watched-btn"' + (watchedItems(show).length ? "" : " disabled") + ">Delete watched…</button>" +
+            '<button type="button" id="delete-selected-btn"></button>' +
+          "</div>" +
           '<table class="ep-table"><thead><tr>' +
-          '<th class="num">#</th><th>File</th><th class="num">Size</th><th class="num">Type</th><th></th>' +
+          '<th></th><th class="num">#</th><th>File</th><th class="num">Size</th><th class="num">Type</th><th></th>' +
           "</tr></thead><tbody>" + itemsHtml + "</tbody></table></section>" +
         '<aside class="side-col"><h3>RECENT HISTORY</h3>' +
           '<ul class="history-list">' + historyHtml + "</ul></aside>" +
@@ -620,6 +631,7 @@
 
   function afterDetailMutation(message) {
     return loadLibrary().then(function () {
+      if (!state.detailKey) { if (message) toast(message); return null; }
       return loadDetail(state.detailKey).then(function () {
         if (message) toast(message);
       });
@@ -733,6 +745,13 @@
         .then(function () { return afterDetailMutation("Metadata refreshed."); })
         .catch(toastError);
     };
+    $("#delete-watched-btn").onclick = function () {
+      openDeleteDialog(show, watchedItems(show), "watched");
+    };
+    $("#delete-selected-btn").onclick = function () {
+      openDeleteDialog(show, tickedItems(show), "selected");
+    };
+    syncDeleteSelected(show);
     $("#anilist-link").onclick = function () { openExternal("anilist", show.title || show.name); };
     $("#nyaa-link").onclick = function () { openExternal("nyaa", show.title || show.name); };
 
@@ -740,11 +759,15 @@
       var idx = Number(row.getAttribute("data-index"));
       var item = (show.items || [])[idx];
       var watchBtn = $(".ep-watch", row);
-      if (watchBtn) watchBtn.onclick = function () {
-        // Effective cutoff: parsed episode number when available, else 1-based position.
-        var effectiveEp = item.episode !== null && item.episode !== undefined ? item.episode : item.index + 1;
-        setWatched(effectiveEp);
+      if (watchBtn) watchBtn.onclick = function () { setWatched(item.number); };
+      var tickBox = $(".ep-tick", row);
+      if (tickBox) tickBox.onchange = function () {
+        if (tickBox.checked) state.deleteTicks[tickKey(item)] = true;
+        else delete state.deleteTicks[tickKey(item)];
+        syncDeleteSelected(show);
       };
+      var deleteBtn = $(".ep-delete", row);
+      if (deleteBtn) deleteBtn.onclick = function () { openDeleteDialog(show, [item], "row"); };
       var playBtn = $(".ep-play", row);
       if (playBtn) playBtn.onclick = function () {
         api("/api/play", { method: "POST", body: { key: show.key, item_index: idx } })
@@ -756,6 +779,114 @@
           .then(function () { toast("Revealed in file manager."); }).catch(toastError);
       };
     });
+  }
+
+  // ---------- deleting episodes ----------
+  function tickKey(item) { return JSON.stringify([item.group, item.label]); }
+  function watchedItems(show) {
+    return (show.items || []).filter(function (i) { return i.deletable && i.number <= show.watched; });
+  }
+  function tickedItems(show) {
+    return (show.items || []).filter(function (i) { return i.deletable && state.deleteTicks[tickKey(i)]; });
+  }
+  function syncDeleteSelected(show) {
+    var count = tickedItems(show).length;
+    var btn = $("#delete-selected-btn");
+    btn.textContent = "Delete selected (" + count + ")…";
+    btn.disabled = count === 0;
+  }
+  function episodes(n) { return n + " episode" + (n === 1 ? "" : "s"); }
+
+  var deleteSeq = 0; // tells a late reply whether its dialog is still the open one
+
+  function openDeleteDialog(show, items, mode) {
+    var seq = ++deleteSeq;
+    var overlay = $("#delete-dialog");
+    var body = $("#delete-body");
+    var lastGroup = ".";
+    var rows = items.map(function (item, i) {
+      var head = "";
+      if (item.group !== lastGroup) {
+        head = '<div class="delete-group">' + esc(item.group) + "</div>";
+        lastGroup = item.group;
+      }
+      var unsure = mode === "watched" && item.group !== ".";
+      return head + '<label class="delete-row">' +
+        '<input type="checkbox" data-i="' + i + '"' + (unsure ? "" : " checked") + ">" +
+        '<span class="d-name">' + esc(item.label) +
+          (item.kind === "disc" ? ' <span class="d-note">whole disc</span>' : "") +
+          (unsure ? ' <span class="d-note warn">check this one</span>' : "") + "</span>" +
+        '<span class="d-size">' + esc(fmtSize(item.size)) + "</span></label>";
+    }).join("");
+    body.innerHTML = rows +
+      '<p class="muted">Your watched count stays at ' + esc(show.watched) + ".</p>" +
+      '<div class="dialog-actions"><button type="button" id="delete-cancel">Cancel</button>' +
+      '<button type="button" id="delete-confirm" class="danger-btn">Move to trash</button></div>';
+
+    var boxes = Array.prototype.slice.call(body.querySelectorAll("input[type=checkbox]"));
+    var confirmBtn = $("#delete-confirm", body);
+    var busy = false;
+    function chosen() {
+      return items.filter(function (item, i) { return boxes[i].checked; });
+    }
+    function sync() {
+      var picked = chosen();
+      var size = picked.reduce(function (sum, item) { return sum + item.size; }, 0);
+      $("#delete-title").textContent = "Move " + episodes(picked.length) + " to the trash?";
+      $("#delete-total").textContent = fmtSize(size);
+      confirmBtn.disabled = busy || picked.length === 0;
+    }
+
+    function finish(deleted, failed, error) {
+      var sameShow = state.detailKey === show.key;
+      var dialogIsMine = seq === deleteSeq && !overlay.hidden;
+      var moved = deleted.length ? "Moved " + episodes(deleted.length) + " to the trash." : "";
+      var problems = failed.map(function (f) {
+        return (f.group !== "." ? f.group + " / " : "") + f.label + ": " + f.error;
+      });
+      if (error) problems = [error.message || "Something went wrong."];
+      else if (sameShow) state.deleteTicks = {};
+
+      if (!problems.length) {
+        if (dialogIsMine) closeOverlay("#delete-dialog");
+        if (sameShow) return afterDetailMutation(moved).catch(toastError);
+        return loadLibrary().then(function () { toast(moved); });
+      }
+      if (dialogIsMine && sameShow) {
+        // No way to resend: the list no longer matches what is on disk.
+        $("#delete-title").textContent = "Delete finished with errors";
+        $("#delete-total").textContent = "";
+        body.innerHTML =
+          (moved ? "<p>" + esc(moved) + "</p>" : "") +
+          '<div class="inline-error" role="alert">' +
+            problems.map(function (line) { return '<div class="d-name">' + esc(line) + "</div>"; }).join("") +
+          "</div>" +
+          '<div class="dialog-actions"><button type="button" id="delete-close">Close</button></div>';
+        $("#delete-close", body).onclick = function () { closeOverlay("#delete-dialog"); };
+        $("#delete-close", body).focus();
+      } else {
+        if (dialogIsMine) closeOverlay("#delete-dialog");
+        toast((moved ? moved + " " : "") + problems.join("; "), true);
+      }
+      return loadLibrary(); // also reloads the show that is open
+    }
+
+    boxes.forEach(function (box) { box.onchange = sync; });
+    $("#delete-cancel", body).onclick = function () { closeOverlay("#delete-dialog"); };
+    confirmBtn.onclick = function () {
+      var sent = chosen().map(function (item) {
+        return { group: item.group, label: item.label, size: item.size };
+      });
+      busy = true;
+      boxes.forEach(function (box) { box.disabled = true; });
+      sync();
+      api("/api/delete-episodes", { method: "POST", body: { key: show.key, items: sent } })
+        .then(function (r) { return finish(r.deleted || [], r.failed || [], null); },
+              function (err) { return finish([], [], err); });
+    };
+    sync();
+    openOverlay("#delete-dialog");
+    $("#delete-cancel", body).focus(); // keep Enter off the button behind
   }
 
   // ---------- selection / keyboard ----------
@@ -829,7 +960,7 @@
   function openOverlay(id) { $(id).hidden = false; }
   function closeOverlay(id) { $(id).hidden = true; }
   function closeTopDialog() {
-    var ids = ["#finish-add-dialog", "#pin-dialog", "#move-dialog", "#settings-dialog"];
+    var ids = ["#delete-dialog", "#finish-add-dialog", "#pin-dialog", "#move-dialog", "#settings-dialog"];
     for (var i = 0; i < ids.length; i++) {
       if (!$(ids[i]).hidden) { closeOverlay(ids[i]); return true; }
     }

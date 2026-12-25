@@ -349,6 +349,8 @@ table.ep-table tr.group-row td {
   padding-top: 14px; border-bottom-color: var(--line-2);
 }
 .row-actions { white-space: nowrap; text-align: right; }
+.ep-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.ep-head h3 { margin: 0 auto 0 0; }
 .history-list { list-style: none; margin: 0; padding: 0; }
 .history-list li { border-bottom: 1px solid var(--line); padding: 6px 0; font-size: 13px; }
 .history-list .h-meta { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
@@ -400,6 +402,16 @@ table.ep-table tr.group-row td {
 .candidate-row img { width: 36px; height: 54px; object-fit: cover; flex: none; }
 .candidate-row .c-title { font-weight: 600; }
 .candidate-row .c-meta { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
+#delete-total { margin-left: auto; margin-right: 12px; font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
+.dialog-body label.delete-row {
+  display: flex; gap: 10px; align-items: baseline;
+  margin: 0; padding: 5px 0; color: var(--text); font-size: 13px;
+}
+.delete-group { font-family: var(--font-mono); font-size: 11px; color: var(--accent-text); padding-top: 10px; }
+.d-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.d-note { color: var(--muted); font-family: var(--font-mono); font-size: 11px; margin-left: 8px; }
+.d-note.warn { color: var(--warn); }
+.d-size { font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
 .settings-section { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 18px; }
 .settings-section:first-child { border-top: none; padding-top: 0; margin-top: 0; }
 .settings-section h3 { font-family: var(--font-display); font-size: 15px; margin: 0 0 10px; }

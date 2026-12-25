@@ -115,6 +115,18 @@
     </div>
   </div>
 
+  <!-- Delete episodes dialog -->
+  <div id="delete-dialog" class="overlay" hidden>
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
+      <div class="dialog-head">
+        <h2 id="delete-title"></h2>
+        <span id="delete-total"></span>
+        <button type="button" class="close-btn" data-close aria-label="Close">&times;</button>
+      </div>
+      <div id="delete-body" class="dialog-body"></div>
+    </div>
+  </div>
+
   <footer id="statusbar">
     <span id="stats-line" class="stats-line"></span>
     <span id="toast" class="toast" role="status"></span>
