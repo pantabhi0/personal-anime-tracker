@@ -92,6 +92,10 @@ def test_clean_title(raw, expected_title, expected_season):
     assert season == expected_season
 
 
+def test_clean_title_superscript_digit_does_not_crash():
+    assert titles.clean_title("² 1080p-2") == ("²", 2)
+
+
 def test_clean_title_keeps_trailing_one():
     cleaned, season = titles.clean_title("Show 1")
     assert season is None

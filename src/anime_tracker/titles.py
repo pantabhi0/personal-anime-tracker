@@ -140,7 +140,7 @@ def clean_title(folder_name: str) -> tuple[str, int | None]:
     base = re.sub(r"[._]+", " ", base)
 
     words = [w for w in base.split() if not _is_tag_token(w)]
-    if from_trailing and words and words[-1].isdigit() and int(words[-1]) == season:
+    if from_trailing and words and words[-1].isdecimal() and int(words[-1]) == season:
         words.pop()
     cleaned = re.sub(r"\s+", " ", " ".join(words)).strip(" -–—")
     return cleaned, season
