@@ -670,6 +670,28 @@ def _store_entry(store: MetaStore, key: str, entry: AniListEntry, now: float, pi
     })
 
 
+def _match_restoring_apostrophes(client: AniListClient, entry) -> AniListEntry | None:
+    """Retry an unmatched entry with lost apostrophes put back in its name."""
+    folder_name = getattr(entry, "name", None) or Path(entry.path).name
+    name = titles.clean_title(folder_name)[0]
+    entry_season = _entry_season(entry)
+    candidates: list[AniListEntry] = []
+    for query in titles.apostrophe_variants(name):
+        results = client.search(query)
+        if client.last_error:
+            break
+        # Only titles that actually restore a word count, so "Girlfriends"
+        # cannot fuzzy-match "Girlfriend".
+        candidates.extend(
+            r for r in results
+            if any(titles.restores_apostrophe(t, name) for t in _candidate_titles(r))
+        )
+        picked = pick_best_match(entry, candidates)
+        if picked is not None and (entry_season is None or _candidate_season(picked) == entry_season):
+            return picked
+    return pick_best_match(entry, candidates)
+
+
 def sync_entry(
     client: AniListClient,
     store: MetaStore,
@@ -682,7 +704,8 @@ def sync_entry(
     """Refresh one entry's metadata.
 
     Pinned → fetch by id (never fuzzy fallback). Unpinned → search the
-    title candidates and pick the best match. On success the record is
+    title candidates and pick the best match, then retry with lost
+    apostrophes restored if nothing matched. On success the record is
     stored and the cover ensured. On failure the existing cached meta
     (if any) is returned and the store is left untouched.
     """
@@ -699,12 +722,14 @@ def sync_entry(
     else:
         seen_queries: set[str] = set()
         candidates: list[AniListEntry] = []
+        search_failed = False
         for query in titles.title_candidates(entry):
             norm = titles.normalize_title(query)
             if norm in seen_queries:
                 continue
             seen_queries.add(norm)
             results = client.search(query)
+            search_failed = search_failed or bool(client.last_error)
             if results:
                 candidates.extend(results)
                 picked = pick_best_match(entry, candidates)
@@ -719,6 +744,8 @@ def sync_entry(
                     break
         if fetched is None and candidates:
             fetched = pick_best_match(entry, candidates)
+        if fetched is None and not search_failed:
+            fetched = _match_restoring_apostrophes(client, entry)
 
     if fetched is None:
         return _cached_entry(store, key)

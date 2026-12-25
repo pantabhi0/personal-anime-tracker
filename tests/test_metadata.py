@@ -546,3 +546,130 @@ def test_sync_all_corrupt_pin_and_meta_id_do_not_raise(tmp_path):
     progress = metadata.sync_all(client, store, [(make_entry("One Piece"), "k1")], now=3000.0)
     assert progress == {"done": 1, "total": 1}
     assert store.get("k1")["meta"]["anilist_id"] == 21
+
+
+# ---------------------------------------------------------------- lost apostrophes
+
+@pytest.mark.parametrize("text,expected", [
+    ("Hells Paradise", ["Hell's Paradise"]),
+    ("Dont Toy With Me Miss Nagatoro", ["Don't Toy With Me Miss Nagatoro"]),
+    ("DONT Stop", ["DON'T Stop"]),
+    ("Im the Evil Lord", ["I'm the Evil Lord"]),
+    ("Hells, Paradise", ["Hell's, Paradise"]),
+    ("Hells: Paradise", ["Hell's: Paradise"]),
+    ("Youre Under Arrest", ["You're Under Arrest"]),
+    ("Ive Been Killing Slimes for 300 Years", [
+        "I've Been Killing Slimes for 300 Years",
+        "I've Been Killing Slime's for 300 Years",
+        "I've Been Killing Slimes for 300 Year's",
+    ]),
+    ("Cats Dogs Rats Bats", [
+        "Cat's Dogs Rats Bats", "Cats Dog's Rats Bats", "Cats Dogs Rat's Bats",
+    ]),
+    ("We Were Well Ill Shell Id", []),
+    ("Miss Kiss is 90s", []),
+    ("Hell's Paradise", []),
+    ("Frieren", []),
+    ("", []),
+])
+def test_apostrophe_variants(text, expected):
+    assert titles.apostrophe_variants(text) == expected
+
+
+def fake_anilist(answers, *, failing=()):
+    """Client over a fake AniList that knows only the searches in *answers*."""
+    queries = []
+
+    def payload_fn(payload, n):
+        query = payload["variables"]["search"]
+        queries.append(query)
+        if query in failing:
+            return RuntimeError("rate limited")
+        return {"data": {"Page": {"media": answers.get(query, [])}}}
+
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    client.queries = queries
+    return client
+
+
+def show(mid, title):
+    return media_dict(mid=mid, romaji=title, english=title, native=None, synonyms=(), cover_url=None)
+
+
+def sync_folder(tmp_path, client, name):
+    return metadata.sync_entry(client, _store(tmp_path), make_entry(name), key="k1", now=2000.0)
+
+
+@pytest.mark.parametrize("folder,restored", [
+    ("Hells Paradise", "Hell's Paradise"),
+    ("JoJos Bizarre Adventure", "JoJo's Bizarre Adventure"),
+    ("Dont Toy With Me Miss Nagatoro", "Don't Toy With Me Miss Nagatoro"),
+])
+def test_sync_finds_show_under_restored_apostrophe(tmp_path, folder, restored):
+    client = fake_anilist({restored: [show(7, restored)]})
+    result = sync_folder(tmp_path, client, folder)
+    assert result is not None and result.anilist_id == 7
+    assert _store(tmp_path).get("k1")["meta"]["anilist_id"] == 7
+
+
+def test_sync_restored_apostrophe_matches_typographic_title(tmp_path):
+    client = fake_anilist({
+        "Frieren Beyond Journey's End": [show(7, "Frieren: Beyond Journey’s End")],
+    })
+    result = sync_folder(tmp_path, client, "Frieren Beyond Journeys End")
+    assert result is not None and result.anilist_id == 7
+
+
+def test_sync_restored_apostrophe_picks_wanted_season(tmp_path):
+    client = fake_anilist({
+        "Hell's Paradise": [show(1, "Hell's Paradise"), show(2, "Hell's Paradise Season 2")],
+    })
+    result = sync_folder(tmp_path, client, "Hells Paradise Season 2")
+    assert result is not None and result.anilist_id == 2
+
+
+def test_sync_sends_contraction_fix_first(tmp_path):
+    client = fake_anilist({})
+    sync_folder(tmp_path, client, "Ive Been Killing Slimes for 300 Years")
+    restored = [q for q in client.queries if "'" in q]
+    assert restored[0] == "I've Been Killing Slimes for 300 Years"
+    assert len(restored) == 3
+
+
+def test_sync_restored_apostrophe_stops_at_first_match(tmp_path):
+    name = "Ive Been Killing Slimes for 300 Years"
+    first = "I've Been Killing Slimes for 300 Years"
+    client = fake_anilist({first: [show(7, first)]})
+    assert sync_folder(tmp_path, client, name).anilist_id == 7
+    assert client.queries[-1] == first
+
+
+def test_sync_ignores_candidate_without_the_restored_word(tmp_path):
+    client = fake_anilist({"Girlfriend's": [show(7, "Girlfriend (♪)")]})
+    assert sync_folder(tmp_path, client, "Girlfriends") is None
+    assert "Girlfriend's" in client.queries
+    assert _store(tmp_path).get("k1") is None
+
+
+def test_sync_normal_match_sends_no_extra_requests(tmp_path):
+    client = fake_anilist({"Hells Paradise": [show(7, "Hells Paradise")]})
+    assert sync_folder(tmp_path, client, "Hells Paradise").anilist_id == 7
+    assert client.queries == ["Hells Paradise"]
+
+
+@pytest.mark.parametrize("failing", ["Hells Paradise", "Completed"])
+def test_sync_failed_search_sends_no_variants_and_keeps_cache(tmp_path, failing):
+    store = _store(tmp_path)
+    _record(store, "k1", _entry_obj(21, "Cached"), fetched_at=500.0)
+    before = (tmp_path / "meta.json").read_bytes()
+    client = fake_anilist({"Hell's Paradise": [show(7, "Hell's Paradise")]}, failing={failing})
+    result = sync_folder(tmp_path, client, "Hells Paradise")
+    assert result.anilist_id == 21
+    assert client.queries == ["Hells Paradise", "Completed"]
+    assert (tmp_path / "meta.json").read_bytes() == before
+
+
+def test_sync_failed_variant_search_stops(tmp_path):
+    client = fake_anilist({}, failing={"Cat's Dogs"})
+    assert sync_folder(tmp_path, client, "Cats Dogs") is None
+    assert client.queries[-1] == "Cat's Dogs"

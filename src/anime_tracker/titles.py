@@ -57,6 +57,20 @@ _SEASON_PHRASE_RES = [
     re.compile(r"\bPart\s+\d{1,2}\b", re.I),
 ]
 
+# Contractions that are never ordinary words ("were", "ill" and friends are
+# left out), keyed without the apostrophe -> where it goes.
+_CONTRACTIONS = {
+    word.replace("'", ""): word.index("'")
+    for word in (
+        "don't can't won't isn't aren't wasn't weren't doesn't didn't hasn't "
+        "haven't hadn't couldn't shouldn't wouldn't ain't i'm i've you're "
+        "you've you'll they're they've they'll we've"
+    ).split()
+}
+_MAX_APOSTROPHE_VARIANTS = 3
+_TRAILING_PUNCT_RE = re.compile(r"[^\w'’]*$")
+_WORD_RE = re.compile(r"\w+(?:['’]\w+)*")
+
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _VERSION_RE = re.compile(r"v\d+", re.I)
 _TRAILING_DIGIT_RE = re.compile(r"\b(\d)\s*$")
@@ -164,6 +178,55 @@ def normalize_title(s: str) -> str:
     lowered = without_marks.casefold()
     spaced = "".join(c if c.isalnum() else " " for c in lowered)
     return re.sub(r"\s+", " ", spaced).strip()
+
+
+def _insert_apostrophe(word: str, index: int) -> str:
+    return f"{word[:index]}'{word[index:]}"
+
+
+def _may_be_possessive(word: str) -> bool:
+    core = word[:_TRAILING_PUNCT_RE.search(word).start()]
+    lowered = core.lower()
+    return (
+        sum(c.isalpha() for c in core) >= 3
+        and lowered.endswith("s")
+        and not lowered.endswith("ss")
+        and "'" not in core
+        and "’" not in core
+    )
+
+
+def apostrophe_variants(text: str) -> list[str]:
+    """Rewrites of *text* with lost apostrophes put back, best first.
+
+    Known contractions are fixed in every variant. A word ending in ``s``
+    may be a possessive or a plural, so each is tried on its own.
+
+    >>> apostrophe_variants("Hells Paradise")
+    ["Hell's Paradise"]
+    """
+    words = str(text).split()
+    fixed = []
+    for word in words:
+        core = word[:_TRAILING_PUNCT_RE.search(word).start()]
+        index = _CONTRACTIONS.get(core.lower())
+        fixed.append(word if index is None else _insert_apostrophe(word, index))
+
+    variants = [" ".join(fixed)] if fixed != words else []
+    for i, word in enumerate(fixed):
+        if _may_be_possessive(word):
+            index = _TRAILING_PUNCT_RE.search(word).start() - 1
+            variants.append(" ".join([*fixed[:i], _insert_apostrophe(word, index), *fixed[i + 1:]]))
+    return variants[:_MAX_APOSTROPHE_VARIANTS]
+
+
+def restores_apostrophe(title: str, name: str) -> bool:
+    """True if *title* has an apostrophe word that *name* spells without one."""
+    plain = {w.casefold() for w in _WORD_RE.findall(name) if "'" not in w and "’" not in w}
+    return any(
+        ("'" in w or "’" in w) and w.replace("'", "").replace("’", "").casefold() in plain
+        for w in _WORD_RE.findall(title)
+    )
 
 
 def title_candidates(entry: "Entry") -> list[str]:
