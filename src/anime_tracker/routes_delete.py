@@ -28,6 +28,15 @@ _CHANGED = "This file changed since the page loaded. Refresh and try again."
 _DISC = "This show folder is itself a disc. Delete it from your file manager."
 _UNSAVED = "Moved to the trash, but the app could not save its record of it."
 _STOPPED = "Not deleted, because the app could not save its record of deleted episodes."
+_LOST = (
+    "Deleted, but the app cannot find it in the trash. "
+    "It may have been removed permanently."
+)
+_AFTER_LOST = "Not deleted, because the previous file could not be found in the trash."
+_LOST_UNSAVED = (
+    "Deleted, but the app cannot find it in the trash and could not save its "
+    "record of it. It may have been removed permanently."
+)
 _LINKED = (
     "This episode is in a linked folder outside this show. "
     "Delete it from your file manager."
@@ -74,11 +83,11 @@ def _delete(services: TrackerServices, entry, wanted) -> tuple[list, list]:
     found = {(i.group, i.label, i.size): i for i in entry.items}
     deleted: list[dict] = []
     failed: list[dict] = []
-    stopped = False  # set once a record cannot be saved
+    stopped = None  # why the rest of the batch is left alone, once set
     for group, label, size in wanted:
         item = found.get((group, label, size))
-        if stopped:
-            error = _STOPPED
+        if stopped is not None:
+            error = stopped
         elif item is None:
             error = _CHANGED
         elif (refusal := delete_refusal(entry, item)) is not None:
@@ -92,16 +101,21 @@ def _delete(services: TrackerServices, entry, wanted) -> tuple[list, list]:
                 record = new_record(
                     key, item, copy, now=time.time(), items=entry.items
                 )
+                # Gone, with no copy found: maybe deleted for good.
+                lost = copy.trashed_path is None
                 try:
                     # Saved at once, so a later failure cannot lose it.
                     services.deletions.add(record)
                 except OSError:
-                    error = _UNSAVED
+                    error = _LOST_UNSAVED if lost else _UNSAVED
                     # Unrecorded deletions would renumber the files left.
-                    stopped = True
+                    stopped = _AFTER_LOST if lost else _STOPPED
                 else:
-                    deleted.append({"group": group, "label": label, "size": size})
-                    continue
+                    if not lost:
+                        deleted.append({"group": group, "label": label, "size": size})
+                        continue
+                    error = _LOST
+                    stopped = _AFTER_LOST
         failed.append({"group": group, "label": label, "error": error})
     return deleted, failed
 

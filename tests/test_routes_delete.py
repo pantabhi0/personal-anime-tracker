@@ -11,7 +11,7 @@ from dataclasses import replace
 import pytest
 
 from anime_tracker import app as app_module
-from anime_tracker.trash import LinuxTrash, TrashError
+from anime_tracker.trash import LinuxTrash, TrashedCopy, TrashError
 from test_server import FakeClient, RecordingLauncher, meta
 from test_trash import nest
 
@@ -22,6 +22,15 @@ STOPPED = "Not deleted, because the app could not save its record of deleted epi
 LINKED = (
     "This episode is in a linked folder outside this show. "
     "Delete it from your file manager."
+)
+LOST = (
+    "Deleted, but the app cannot find it in the trash. "
+    "It may have been removed permanently."
+)
+AFTER_LOST = "Not deleted, because the previous file could not be found in the trash."
+LOST_UNSAVED = (
+    "Deleted, but the app cannot find it in the trash and could not save its "
+    "record of it. It may have been removed permanently."
 )
 
 
@@ -253,6 +262,64 @@ def test_unsaved_record_stops_the_batch(library, root, tmp_path, monkeypatch):
     assert [p.name for p in (tmp_path / "Trash" / "files").iterdir()] == [labels[0]]
     assert (root / "Show" / labels[1]).is_file()
     assert (root / "Show" / labels[2]).is_file()
+
+
+def lose_files(http, monkeypatch):
+    """A trash that deletes for good, so no trashed copy can be found."""
+
+    def move(path):
+        size = path.stat().st_size
+        path.unlink()
+        return TrashedCopy(None, None, str(path), "", size)
+
+    monkeypatch.setattr(services_of(http).trash, "move", move)
+
+
+def test_file_missing_from_the_trash_stops_the_batch(library, root, monkeypatch):
+    http, key = library(*episodes(1, 2, 3))
+    labels = [f"Show - {n:02d}.mkv" for n in (1, 2, 3)]
+    items = picked(http, key, *labels)
+    lose_files(http, monkeypatch)
+
+    body = delete(http, key, items).get_json()
+
+    assert body == {
+        "deleted": [],
+        "failed": [
+            failure(labels[0], LOST),
+            failure(labels[1], AFTER_LOST),
+            failure(labels[2], AFTER_LOST),
+        ],
+    }
+    assert sorted(p.name for p in (root / "Show").iterdir()) == labels[1:]
+    records = services_of(http).deletions.records()
+    assert [r.label for r in records] == labels[:1]
+    assert [i["number"] for i in show_of(http, key)["items"]] == [2, 3]
+
+
+def test_lost_file_without_a_record_still_says_it_may_be_gone(
+    library, root, monkeypatch
+):
+    http, key = library(*episodes(1, 2))
+    labels = [f"Show - {n:02d}.mkv" for n in (1, 2)]
+    items = picked(http, key, *labels)
+    lose_files(http, monkeypatch)
+
+    def add(record):
+        raise OSError(28, "No space left on device", "/secret/path")
+
+    monkeypatch.setattr(services_of(http).deletions, "add", add)
+
+    body = delete(http, key, items).get_json()
+
+    assert body == {
+        "deleted": [],
+        "failed": [
+            failure(labels[0], LOST_UNSAVED),
+            failure(labels[1], AFTER_LOST),
+        ],
+    }
+    assert [p.name for p in (root / "Show").iterdir()] == labels[1:]
 
 
 def test_failed_rows_name_their_group(library):
