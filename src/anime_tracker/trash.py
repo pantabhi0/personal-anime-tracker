@@ -166,6 +166,39 @@ def _read_info(path: Path) -> tuple[str, str] | None:
     return fields["Path"], fields["DeletionDate"]
 
 
+def _copy_status(
+    copy: TrashedCopy,
+    read_info: Callable[[Path], tuple[str, str] | None],
+) -> CopyStatus:
+    """The state of *copy*; the gate before any permanent deletion.
+
+    ``read_info`` returns the ``(original path, deletion stamp)`` that
+    an info file states, or None if it cannot be read.
+    """
+    if copy.trashed_path is None:
+        return "unknown"
+    try:
+        os.lstat(copy.trashed_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "gone"
+    except OSError:
+        return "unknown"
+    if copy.info_path is None:
+        return "unknown"
+    info = read_info(Path(copy.info_path))
+    if info is None:
+        return "unknown"
+    if info != (copy.info_original, copy.stamp):
+        return "gone"  # the name now belongs to another item
+    # Compare with the size measured before the move, not with any size
+    # the system recorded, which may be counted differently.
+    try:
+        size = path_size(Path(copy.trashed_path))
+    except OSError:
+        return "unknown"
+    return "present" if size == copy.size else "unknown"
+
+
 def _fitted_name(name: str, counter: str) -> str:
     """*name* with *counter* before the suffix, shortened to fit.
 
@@ -295,26 +328,7 @@ class LinuxTrash:
 
     def status(self, copy: TrashedCopy) -> CopyStatus:
         """Whether *copy* is still in the trash as it was put there."""
-        if copy.trashed_path is None:
-            return "unknown"
-        try:
-            os.lstat(copy.trashed_path)
-        except (FileNotFoundError, NotADirectoryError):
-            return "gone"
-        except OSError:
-            return "unknown"
-        if copy.info_path is None:
-            return "unknown"
-        info = _read_info(Path(copy.info_path))
-        if info is None:
-            return "unknown"
-        if info != (copy.info_original, copy.stamp):
-            return "gone"  # the name now belongs to another item
-        try:
-            size = path_size(Path(copy.trashed_path))
-        except OSError:
-            return "unknown"
-        return "present" if size == copy.size else "unknown"
+        return _copy_status(copy, _read_info)
 
     def purge(self, copy: TrashedCopy) -> bool:
         """Permanently remove *copy*; True only if it was and now is not."""
@@ -323,14 +337,46 @@ class LinuxTrash:
         return _remove_copy(copy)
 
 
+def _make_writable(path: str | Path) -> None:
+    """Clear the read-only bit, which stops Windows deleting a file."""
+    mode = os.lstat(path).st_mode
+    if not stat.S_ISLNK(mode):  # chmod would change the link's target
+        os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE)
+
+
+def _remove_tree(folder: Path) -> None:
+    """``shutil.rmtree`` that also removes read-only items."""
+
+    def retry(function, path, error) -> None:
+        if not isinstance(error, PermissionError) or function not in (
+            os.unlink,
+            os.rmdir,
+        ):
+            raise error
+        _make_writable(path)
+        function(path)
+
+    # rmtree never follows symlinks. ``onerror`` is deprecated from 3.12.
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(folder, onexc=retry)
+    else:
+        shutil.rmtree(
+            folder, onerror=lambda function, path, info: retry(function, path, info[1])
+        )
+
+
 def _remove_copy(copy: TrashedCopy) -> bool:
     """Permanently remove a copy already confirmed to be present."""
     target = Path(copy.trashed_path)
     try:
         if stat.S_ISDIR(os.lstat(target).st_mode):
-            shutil.rmtree(target)  # never follows symlinks
+            _remove_tree(target)
         else:
-            os.unlink(target)
+            try:
+                os.unlink(target)
+            except PermissionError:
+                _make_writable(target)
+                os.unlink(target)
     except OSError:
         return False  # keep the info file so the item stays listed
     # Content first, then info: a leftover info file is harmless.
@@ -368,6 +414,11 @@ def _read_recycle_info(path: Path) -> tuple[str, int, int] | None:
     except OSError:
         return None
     return parse_recycle_info(data)
+
+
+def _read_recycle_stamp(path: Path) -> tuple[str, str] | None:
+    info = _read_recycle_info(path)
+    return None if info is None else (info[0], str(info[2]))
 
 
 def _readable_subfolders(folder: Path) -> list[Path]:
@@ -605,7 +656,17 @@ class WindowsTrash:
         except OSError as exc:
             failure = exc
         if os.path.lexists(source):
-            raise TrashError(failed) from failure
+            # A folder with a file in use may have been moved only in part.
+            try:
+                whole = path_size(source) == size
+            except OSError:
+                whole = False
+            if whole:
+                raise TrashError(failed) from failure
+            raise TrashError(
+                f"Only part of “{path.name}” was moved: what is missing from "
+                "it is in the Recycle Bin, and the rest was left in place."
+            ) from failure
 
         # The file has gone: from here on, report it as trashed.
         wanted = str(source).lower()
@@ -645,29 +706,7 @@ class WindowsTrash:
 
     def status(self, copy: TrashedCopy) -> CopyStatus:
         """Whether *copy* is still in the Recycle Bin as it was put there."""
-        if copy.trashed_path is None:
-            return "unknown"
-        try:
-            os.lstat(copy.trashed_path)
-        except (FileNotFoundError, NotADirectoryError):
-            return "gone"
-        except OSError:
-            return "unknown"
-        if copy.info_path is None:
-            return "unknown"
-        info = _read_recycle_info(Path(copy.info_path))
-        if info is None:
-            return "unknown"
-        original, _, filetime = info
-        if (original, str(filetime)) != (copy.info_original, copy.stamp):
-            return "gone"  # the name now belongs to another item
-        # The size Windows recorded may be counted differently, so
-        # compare the content with the size measured before the move.
-        try:
-            size = path_size(Path(copy.trashed_path))
-        except OSError:
-            return "unknown"
-        return "present" if size == copy.size else "unknown"
+        return _copy_status(copy, _read_recycle_stamp)
 
     def purge(self, copy: TrashedCopy) -> bool:
         """Permanently remove *copy*; True only if it was and now is not."""

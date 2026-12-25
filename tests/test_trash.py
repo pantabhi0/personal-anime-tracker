@@ -11,6 +11,7 @@ from anime_tracker import trash as trash_module
 from anime_tracker.trash import (
     LinuxTrash,
     TrashError,
+    TrashedCopy,
     WindowsTrash,
     default_trash,
     parse_recycle_info,
@@ -527,3 +528,89 @@ def test_windows_refuses_folder_that_cannot_be_read_completely(tmp_path, monkeyp
 
     monkeypatch.setattr("anime_tracker.trash.os.scandir", scandir)
     assert "Could not read everything" in refusal(tmp_path, tmp_path / "Disc")
+
+
+def lock(monkeypatch, *names: str) -> list[str]:
+    """Make unlinking *names* fail, as on Windows, until they are chmodded."""
+    locked, chmodded = set(names), []
+    real_unlink, real_chmod = os.unlink, os.chmod
+
+    def unlink(path, *, dir_fd=None):
+        if os.path.basename(path) in locked:
+            raise PermissionError(13, "Access is denied")
+        real_unlink(path, dir_fd=dir_fd)
+
+    def chmod(path, mode, **kwargs):
+        chmodded.append(os.path.basename(path))
+        locked.discard(os.path.basename(path))
+        real_chmod(path, mode, **kwargs)
+
+    monkeypatch.setattr("anime_tracker.trash.os.unlink", unlink)
+    monkeypatch.setattr("anime_tracker.trash.os.chmod", chmod)
+    return chmodded
+
+
+def test_read_only_file_is_purged(tmp_path, monkeypatch):
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle)
+    copy = trash.move(make(tmp_path / "lib" / "ep.mkv"))
+    chmodded = lock(monkeypatch, "$RABC123.mkv")
+    assert trash.purge(copy) is True
+    assert chmodded == ["$RABC123.mkv"]
+    assert not Path(copy.trashed_path).exists()
+    assert not Path(copy.info_path).exists()
+
+
+def test_folder_with_a_read_only_file_is_purged_whole(tmp_path, monkeypatch):
+    for name in ("a.m2ts", "b.m2ts", "c.m2ts"):
+        make(tmp_path / "lib" / "Disc" / "BDMV" / name)
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle)
+    copy = trash.move(tmp_path / "lib" / "Disc")
+    chmodded = lock(monkeypatch, "b.m2ts")
+    assert trash.purge(copy) is True
+    assert chmodded == ["b.m2ts"]
+    assert not Path(copy.trashed_path).exists()
+
+
+def test_making_writable_never_touches_a_symlink_target(tmp_path):
+    target = make(tmp_path / "real.mkv")
+    target.chmod(0o400)
+    (tmp_path / "link.mkv").symlink_to(target)
+    trash_module._make_writable(str(tmp_path / "link.mkv"))
+    assert target.stat().st_mode & 0o777 == 0o400
+    trash_module._make_writable(str(target))
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_both_trashes_share_the_status_check(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr("anime_tracker.trash._copy_status",
+                        lambda copy, read_info: seen.append(copy) or "gone")
+    copy = TrashedCopy("x", "y", "z", "1", 1)
+    assert LinuxTrash(home_trash=tmp_path).status(copy) == "gone"
+    assert WindowsTrash().status(copy) == "gone"
+    assert seen == [copy, copy]
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_windows_partly_recycled_folder_is_reported(tmp_path, monkeypatch, unreadable):
+    disc = tmp_path / "lib" / "Disc"
+    moved = make(disc / "a.m2ts")
+    kept = make(disc / "b.m2ts")
+
+    def recycle(path):
+        os.rename(moved, tmp_path / "a.m2ts")
+        if unreadable:
+            def denied(_path):
+                raise PermissionError(13, "Access is denied", str(disc))
+            monkeypatch.setattr("anime_tracker.trash.path_size", denied)
+        raise OSError("aborted")
+
+    with pytest.raises(TrashError) as err:
+        windows(tmp_path / "bin", recycle).move(disc)
+    message = str(err.value)
+    assert "Only part" in message and "Recycle Bin" in message
+    assert "It was left in place" not in message
+    assert str(tmp_path) not in message
+    assert kept.exists()
