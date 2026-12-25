@@ -35,11 +35,27 @@ class DeletionRecord:
     deleted_at: float
     copy: TrashedCopy
     emptied: bool = False
+    # Labels of the other files of the same episode, in the same group,
+    # that were on disk at deletion: none of them is a re-download.
+    siblings: tuple[str, ...] = ()
 
 
 def new_record(
-    entry_key: str, item: PlayableItem, copy: TrashedCopy, *, now: float
+    entry_key: str,
+    item: PlayableItem,
+    copy: TrashedCopy,
+    *,
+    now: float,
+    items: list[PlayableItem],
 ) -> DeletionRecord:
+    """The record of deleting *item*; *items* is the entry's items then."""
+    siblings = tuple(
+        other.label
+        for other in items
+        if item.episode is not None
+        and other.path != item.path
+        and (other.group, other.episode) == (item.group, item.episode)
+    )
     return DeletionRecord(
         id=uuid.uuid4().hex,
         entry_key=entry_key,
@@ -51,7 +67,32 @@ def new_record(
         original_path=str(item.path),
         deleted_at=now,
         copy=copy,
+        siblings=siblings,
     )
+
+
+def _retire(
+    active: list[DeletionRecord], label: str, group: str, episode: int | None
+) -> None:
+    """Retire the newest record that a file of this episode stands in for."""
+    if episode is None:
+        return
+    for index in range(len(active) - 1, -1, -1):
+        record = active[index]
+        if (record.group, record.episode) == (group, episode) and (
+            label not in record.siblings
+        ):
+            del active[index]
+            return
+
+
+def _retire_path(active: list[DeletionRecord], path: str) -> bool:
+    """Retire the record of the file at *path*, if there is one."""
+    for index, record in enumerate(active):
+        if record.original_path == path:
+            del active[index]
+            return True
+    return False
 
 
 def active_items(
@@ -59,23 +100,22 @@ def active_items(
 ) -> list[PlayableItem]:
     """The deleted items of one entry that still count.
 
-    A record stops counting when its file is back, or when *items* holds
-    the same episode in the same group. An episode (or, unnumbered, a
-    path) deleted more than once counts once: the newest record wins.
+    The records are replayed oldest first. Each deleted file, then each
+    file on disk, retires at most one earlier record: the one with its
+    path, else the newest of its episode (same group) that did not see
+    it on disk. So a re-download or a repeated deletion counts once,
+    while different files sharing an episode number each count. A record
+    whose file is back never counts.
     """
-    present = {(item.group, item.episode) for item in items if item.episode is not None}
-    newest: dict[tuple, DeletionRecord] = {}
-    for record in records:
-        if os.path.lexists(record.original_path):
-            continue
-        if record.episode is None:
-            key: tuple = ("path", record.original_path)
-        elif (record.group, record.episode) in present:
-            continue
-        else:
-            key = ("episode", record.group, record.episode)
-        if key not in newest or record.deleted_at >= newest[key].deleted_at:
-            newest[key] = record
+    active: list[DeletionRecord] = []
+    for record in sorted(records, key=lambda r: r.deleted_at):
+        if not _retire_path(active, record.original_path):
+            _retire(active, record.label, record.group, record.episode)
+        active.append(record)
+    # Every path match comes first, so no file takes another's record.
+    unmatched = [item for item in items if not _retire_path(active, str(item.path))]
+    for item in unmatched:
+        _retire(active, item.label, item.group, item.episode)
     return [
         PlayableItem(
             path=Path(record.original_path),
@@ -85,15 +125,21 @@ def active_items(
             size=record.size,
             episode=record.episode,
         )
-        for record in newest.values()
+        for record in active
+        if not os.path.lexists(record.original_path)
     ]
 
 
 def _parse(row: Any) -> DeletionRecord | None:
     """The record stored in *row*, or None if the row is malformed."""
     try:
-        record = DeletionRecord(**{**row, "copy": TrashedCopy(**row["copy"])})
-    except (TypeError, KeyError):
+        siblings = row.get("siblings", ())
+        if not isinstance(siblings, (list, tuple)):
+            return None
+        record = DeletionRecord(
+            **{**row, "copy": TrashedCopy(**row["copy"]), "siblings": tuple(siblings)}
+        )
+    except (AttributeError, TypeError, KeyError):
         return None
     copy = record.copy
     well_formed = (
@@ -107,6 +153,7 @@ def _parse(row: Any) -> DeletionRecord | None:
                 record.original_path,
                 copy.info_original,
                 copy.stamp,
+                *record.siblings,
             )
         )
         and all(

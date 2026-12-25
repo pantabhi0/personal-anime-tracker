@@ -141,7 +141,7 @@ def _list_dir(path: Path) -> list[Path]:
 
 def _sort_key(item: PlayableItem):
     return (item.episode is None, item.episode if item.episode is not None else 0,
-            _natural_key(item.label))
+            _natural_key(item.label), item.label)
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +336,7 @@ def _collect(directory: Path, entry_path: Path, ancestors: frozenset[Path]) -> l
 
     direct.sort(key=_sort_key)
     items = list(direct)
-    for child_dir in sorted(child_dirs, key=lambda p: _natural_key(p.name)):
+    for child_dir in sorted(child_dirs, key=lambda p: (_natural_key(p.name), p.name)):
         resolved = _resolved(child_dir)
         if resolved in ancestors:  # symlink cycle guard
             continue

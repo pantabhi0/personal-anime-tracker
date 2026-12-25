@@ -39,7 +39,9 @@ def atomic_write_json(path: Path, obj: Any) -> None:
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            # ASCII escapes, so a file name that is not UTF-8 (held as
+            # lone surrogates) can still be written and reads back as is.
+            json.dump(obj, fh, ensure_ascii=True, indent=2, sort_keys=True)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())

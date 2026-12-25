@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from anime_tracker.deletions import DeletionStore, active_items, new_record
-from anime_tracker.library import Entry, PlayableItem, number_items
+from anime_tracker.library import (
+    Entry,
+    PlayableItem,
+    collect_entry_items,
+    number_items,
+)
 from anime_tracker.settings import Root
 from anime_tracker.trash import TrashedCopy
 
@@ -23,7 +29,7 @@ def item(tmp_path):
     return make
 
 
-def rec(item, deleted_at=1.0, entry_key=None):
+def rec(item, deleted_at=1.0, entry_key=None, items=()):
     copy = TrashedCopy(
         trashed_path=f"/trash/files/{item.label}",
         info_path=f"/trash/info/{item.label}.trashinfo",
@@ -32,7 +38,7 @@ def rec(item, deleted_at=1.0, entry_key=None):
         size=item.size,
     )
     key = entry_key if entry_key is not None else str(item.path.parent)
-    return new_record(key, item, copy, now=deleted_at)
+    return new_record(key, item, copy, now=deleted_at, items=list(items))
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +133,103 @@ def test_deleting_same_unnumbered_file_twice_counts_once(item):
     movie = item("Movie.mkv")
     bigger = replace(movie, size=9)
     assert active_items([rec(movie, 1.0), rec(bigger, 2.0)], []) == [bigger]
+
+
+def test_new_record_lists_same_episode_files_in_the_same_group(item):
+    episode = item("ep 05.mkv", 5)
+    others = [
+        episode,
+        item("ep 05 v2.mkv", 5),
+        item("ep 05 ova.mkv", 5, group="OVA"),
+        item("ep 06.mkv", 6),
+    ]
+    assert rec(episode, items=others).siblings == ("ep 05 v2.mkv",)
+    movie = item("Movie.mkv")
+    assert rec(movie, items=[movie, item("Special.mkv")]).siblings == ()
+
+
+class Show:
+    """A real show folder whose files can be deleted and added."""
+
+    def __init__(self, path: Path, *names: str) -> None:
+        self.path = path
+        self.records = []
+        self.add(*names)
+
+    def add(self, *names):
+        self.path.mkdir(exist_ok=True)
+        for name in names:
+            (self.path / name).write_bytes(b"x")
+
+    def delete(self, *names):
+        for name in names:
+            items = collect_entry_items(self.path)
+            gone = next(i for i in items if i.label == name)
+            self.records.append(rec(gone, float(len(self.records)), items=items))
+            gone.path.unlink()
+
+    def active(self):
+        return active_items(self.records, collect_entry_items(self.path))
+
+    def known(self):
+        return len(collect_entry_items(self.path)) + len(self.active())
+
+    def number_of(self, name):
+        items = collect_entry_items(self.path)
+        numbers = number_items(items, self.active())
+        return next(n for i, n in zip(items, numbers) if i.label == name)
+
+
+def test_deleting_one_of_two_files_of_an_episode_shifts_nothing(tmp_path):
+    show = Show(
+        tmp_path / "Show",
+        "Show - 01.mkv", "Show - 01 [v2].mkv", "Movie.mkv", "Special.mkv",
+    )
+    show.delete("Show - 01 [v2].mkv")
+    assert show.number_of("Movie.mkv") == 3
+    assert show.number_of("Special.mkv") == 4
+
+
+def test_seasons_sharing_a_folder_each_count(tmp_path):
+    first = [f"Show S01E0{n}.mkv" for n in (1, 2, 3)]
+    second = [f"Show S02E0{n}.mkv" for n in (1, 2, 3)]
+    show = Show(tmp_path / "Show", *first, *second, "Finale Movie.mkv")
+
+    def check():
+        assert show.known() == 7
+        assert show.number_of("Finale Movie.mkv") == 7
+
+    show.delete(*first)
+    check()
+    show.delete(*second)
+    check()
+    show.add(first[0])
+    check()
+
+
+def test_renamed_redownloads_of_an_episode_count_once(tmp_path):
+    show = Show(tmp_path / "Show", "a - 05.mkv")
+    show.delete("a - 05.mkv")
+    show.add("b - 05.mkv")
+    show.delete("b - 05.mkv")
+    assert [i.label for i in show.active()] == ["b - 05.mkv"]
+    show.add("c - 05.mkv")
+    assert show.active() == []
+
+
+def test_restored_file_retires_only_its_own_record(tmp_path):
+    show = Show(tmp_path / "Show", "a - 05.mkv", "b - 05.mkv")
+    show.delete("a - 05.mkv", "b - 05.mkv")
+    show.add("a - 05.mkv")
+    assert [i.label for i in show.active()] == ["b - 05.mkv"]
+
+
+def test_path_matches_are_handled_before_episode_matches(item):
+    other, restored, gone = (item(f"{n} - 05.mkv", 5) for n in ("a", "b", "c"))
+    records = [rec(restored, 1.0, items=[gone]), rec(gone, 2.0, items=[other])]
+    # "a" comes first, and on its own would take b's record, leaving b
+    # to take c's.
+    assert active_items(records, [other, restored]) == [gone]
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +327,8 @@ def test_malformed_rows_are_skipped_but_not_discarded(tmp_path, item):
         {**row, "size": "7"},
         {**row, "kind": "folder"},
         {**row, "episode": "1"},
+        {**row, "siblings": "ep"},
+        {**row, "siblings": [1]},
     ]
     path.write_text(json.dumps(bad_rows + [row]))
     assert store.records() == [good]
@@ -250,3 +355,24 @@ def test_unreadable_file_reads_empty_and_is_never_replaced(tmp_path, item, monke
     monkeypatch.undo()
     assert path.read_text() == "[]"
     assert list(tmp_path.glob("*.bad*")) == []
+
+
+def test_siblings_round_trip_and_default_to_empty(tmp_path, item):
+    path = tmp_path / "deletions.json"
+    store = DeletionStore(path)
+    record = rec(item("a - 05.mkv", 5), items=[item("b - 05.mkv", 5)])
+    store.add(record)
+    assert store.records() == [record]
+    assert record.siblings == ("b - 05.mkv",)
+
+    row = json.loads(path.read_text())[0]
+    del row["siblings"]
+    path.write_text(json.dumps([row]))
+    assert store.records() == [replace(record, siblings=())]
+
+
+def test_name_that_is_not_utf8_round_trips(tmp_path, item):
+    store = DeletionStore(tmp_path / "deletions.json")
+    record = rec(item(os.fsdecode(b"ep\xff 01.mkv"), 1))
+    store.add(record)
+    assert store.records() == [record]

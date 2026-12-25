@@ -452,6 +452,36 @@ def test_find_entry_by_path_outside_all_roots(lib_root, make_files, tmp_path):
     assert find_entry_by_path([], str(lib_root / "Show")) is None
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_names_are_numbered_in_listed_order(lib_root, make_files, monkeypatch, reverse):
+    make_files(
+        lib_root,
+        "Show/Movie.mkv",
+        "Show/movie.mkv",
+        "Show/Part 1 end.mkv",
+        "Show/Part 01 end.mkv",
+        "Show/S2/a.mkv",
+        "Show/S2/c.mkv",
+        "Show/S02/b.mkv",
+        "Show/S02/d.mkv",
+    )
+    # The filesystem's listing order must not matter.
+    real = library._list_dir
+    monkeypatch.setattr(
+        library, "_list_dir", lambda p: sorted(real(p), reverse=reverse)
+    )
+    items = collect_entry_items(lib_root / "Show")
+    assert [i.label for i in items] == [
+        "Movie.mkv", "movie.mkv", "Part 01 end.mkv", "Part 1 end.mkv",
+        "b.mkv", "d.mkv", "a.mkv", "c.mkv",
+    ]
+    assert library.number_items(items, []) == list(range(1, 9))
+    for gone in range(len(items)):
+        rest = items[:gone] + items[gone + 1:]
+        expected = [n for n in range(1, 9) if n != gone + 1]
+        assert library.number_items(rest, [items[gone]]) == expected
+
+
 def test_kept_folder_stays_an_entry_without_direct_episodes(lib_root, make_files):
     make_files(lib_root, "Show/OVA/Show OVA - 01.mkv")
     root = Root(path=str(lib_root), kind="completed")
