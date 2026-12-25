@@ -1,0 +1,252 @@
+"""Deletion records: numbering, which records still count, and storage."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from anime_tracker.deletions import DeletionStore, active_items, new_record
+from anime_tracker.library import Entry, PlayableItem, number_items
+from anime_tracker.settings import Root
+from anime_tracker.trash import TrashedCopy
+
+
+@pytest.fixture()
+def item(tmp_path):
+    def make(label, episode=None, group="."):
+        path = tmp_path / "Show" / group / label  # never created
+        return PlayableItem(path, "file", group, label, 7, episode)
+
+    return make
+
+
+def rec(item, deleted_at=1.0, entry_key=None):
+    copy = TrashedCopy(
+        trashed_path=f"/trash/files/{item.label}",
+        info_path=f"/trash/info/{item.label}.trashinfo",
+        info_original=str(item.path),
+        stamp="2026-12-25T10:00:00",
+        size=item.size,
+    )
+    key = entry_key if entry_key is not None else str(item.path.parent)
+    return new_record(key, item, copy, now=deleted_at)
+
+
+# ---------------------------------------------------------------------------
+# numbering
+# ---------------------------------------------------------------------------
+
+
+def test_unnumbered_items_keep_their_numbers(item):
+    a, b, c, d = (item(f"{n}.mkv") for n in ("A", "B", "C", "D"))
+    assert number_items([c, d], [a, b]) == [3, 4]
+
+
+def test_numbered_items_ignore_position(item):
+    assert number_items([item("x - 10.mkv", 10)], []) == [10]
+
+
+def test_subfolder_items_come_after_parent_items(item):
+    present = [item("Z.mkv"), item("A.mkv", group="OVA")]
+    assert number_items(present, [item("Y.mkv")]) == [2, 3]
+
+
+def test_folders_are_ordered_naturally_and_parents_first(item):
+    present = [
+        item("a.mkv", group="S10"),
+        item("a.mkv", group="S2"),
+        item("a.mkv", group="S2/Extra"),
+    ]
+    assert number_items(present, []) == [3, 1, 2]
+
+
+def test_entry_known_and_numbers(tmp_path, item):
+    a, b, c = (item(f"{n}.mkv") for n in ("A", "B", "C"))
+    root = Root(path=str(tmp_path), kind="completed")
+    entry = Entry(path=tmp_path / "Show", root=root, name="Show", items=[b, c], deleted=[a])
+    assert entry.available == 2
+    assert entry.known == 3
+    assert entry.numbers == [2, 3]
+
+
+# ---------------------------------------------------------------------------
+# new_record / active_items
+# ---------------------------------------------------------------------------
+
+
+def test_new_record_copies_item_and_has_unique_id(item):
+    episode = item("ep 05.mkv", 5, group="OVA")
+    first, second = rec(episode, 3.0), rec(episode, 3.0)
+    assert first.id != second.id
+    assert len(first.id) == 32
+    assert (first.group, first.label, first.kind, first.size, first.episode) == (
+        "OVA", "ep 05.mkv", "file", 7, 5,
+    )
+    assert first.original_path == str(episode.path)
+    assert first.deleted_at == 3.0
+    assert first.emptied is False
+
+
+def test_active_returns_playable_items_even_when_emptied(item):
+    episode = item("ep 05.mkv", 5)
+    assert active_items([replace(rec(episode), emptied=True)], []) == [episode]
+
+
+def test_active_drops_restored_file(item):
+    episode = item("ep 05.mkv", 5)
+    episode.path.parent.mkdir(parents=True)
+    episode.path.write_bytes(b"x")
+    assert active_items([rec(episode)], []) == []
+
+
+def test_active_drops_redownloaded_episode_in_same_group(item):
+    record = rec(item("ep 05.mkv", 5))
+    assert active_items([record], [item("ep 05 v2.mkv", 5)]) == []
+
+
+def test_active_keeps_record_when_same_episode_is_in_another_group(item):
+    episode = item("ep 05.mkv", 5)
+    assert active_items([rec(episode)], [item("ova 05.mkv", 5, group="OVA")]) == [episode]
+
+
+def test_active_unnumbered_is_not_dropped_by_other_unnumbered_items(item):
+    movie = item("Movie.mkv")
+    assert active_items([rec(movie)], [item("Other.mkv")]) == [movie]
+
+
+def test_deleting_same_episode_twice_counts_once(item):
+    old, new = item("ep 05.mkv", 5), item("ep 05 v2.mkv", 5)
+    assert active_items([rec(old, 1.0), rec(new, 2.0)], []) == [new]
+    assert active_items([rec(new, 2.0), rec(old, 1.0)], []) == [new]
+
+
+def test_deleting_same_unnumbered_file_twice_counts_once(item):
+    movie = item("Movie.mkv")
+    bigger = replace(movie, size=9)
+    assert active_items([rec(movie, 1.0), rec(bigger, 2.0)], []) == [bigger]
+
+
+# ---------------------------------------------------------------------------
+# DeletionStore
+# ---------------------------------------------------------------------------
+
+
+def test_store_missing_file_is_empty_and_noop_writes_nothing(tmp_path):
+    path = tmp_path / "deletions.json"
+    store = DeletionStore(path)
+    assert store.records() == []
+    store.mark_emptied({"nope"})
+    store.migrate_entry("/a/Show", "/b/Show")
+    assert not path.exists()
+
+
+def test_store_roundtrip_and_mark_emptied(tmp_path, item):
+    path = tmp_path / "data" / "deletions.json"
+    first, second = rec(item("ep 01.mkv", 1)), rec(item("Movie.mkv"))
+    store = DeletionStore(path)
+    store.add(first)
+    store.add(second)
+    assert DeletionStore(path).records() == [first, second]
+
+    store.mark_emptied({second.id})
+    assert DeletionStore(path).records() == [first, replace(second, emptied=True)]
+
+
+def test_store_migrate_entry_matches_whole_components(tmp_path):
+    def at(entry_key, relative):
+        path = Path(entry_key) / relative
+        episode = PlayableItem(path, "file", ".", path.name, 7, None)
+        return rec(episode, entry_key=entry_key)
+
+    moved = at("/a/Show", "OVA/ep.mkv")
+    disc = replace(at("/a/Show", "x"), original_path="/a/Show")
+    other = at("/a/Show 2", "ep.mkv")
+    store = DeletionStore(tmp_path / "deletions.json")
+    for record in (moved, disc, other):
+        store.add(record)
+
+    store.migrate_entry("/a/Show", "/b/Show")
+
+    assert store.records() == [
+        replace(moved, entry_key="/b/Show", original_path=str(Path("/b/Show/OVA/ep.mkv"))),
+        replace(disc, entry_key="/b/Show", original_path=str(Path("/b/Show"))),
+        other,
+    ]
+
+
+def test_damaged_file_reads_empty_and_is_kept_aside(tmp_path, item):
+    path = tmp_path / "deletions.json"
+    path.write_text("{oops")
+    store = DeletionStore(path)
+    record = rec(item("ep 01.mkv", 1))
+    assert store.records() == []
+    assert path.read_text() == "{oops"  # reading leaves it alone
+    store.add(record)
+    assert store.records() == [record]
+    assert (tmp_path / "deletions.json.bad").read_text() == "{oops"
+
+
+@pytest.mark.parametrize("content", [b'{"not": "a list"}', b"\xff\xfe"])
+def test_other_damage_is_also_kept_aside(tmp_path, item, content):
+    path = tmp_path / "deletions.json"
+    path.write_bytes(content)
+    store = DeletionStore(path)
+    assert store.records() == []
+    store.add(rec(item("ep 01.mkv", 1)))
+    assert (tmp_path / "deletions.json.bad").read_bytes() == content
+
+
+def test_earlier_damaged_copies_are_not_overwritten(tmp_path, item):
+    path = tmp_path / "deletions.json"
+    store = DeletionStore(path)
+    for content in ("{one", "{two", "{three"):
+        path.write_text(content)
+        store.add(rec(item("ep 01.mkv", 1)))
+    assert (tmp_path / "deletions.json.bad").read_text() == "{one"
+    assert (tmp_path / "deletions.json.bad.2").read_text() == "{two"
+    assert (tmp_path / "deletions.json.bad.3").read_text() == "{three"
+
+
+def test_malformed_rows_are_skipped_but_not_discarded(tmp_path, item):
+    path = tmp_path / "deletions.json"
+    store = DeletionStore(path)
+    good = rec(item("ep 01.mkv", 1))
+    store.add(good)
+    row = json.loads(path.read_text())[0]
+    bad_rows = [
+        "junk",
+        {"id": "x"},
+        {**row, "copy": None},
+        {**row, "copy": {**row["copy"], "size": "7"}},
+        {**row, "size": "7"},
+        {**row, "kind": "folder"},
+        {**row, "episode": "1"},
+    ]
+    path.write_text(json.dumps(bad_rows + [row]))
+    assert store.records() == [good]
+
+    added = rec(item("ep 02.mkv", 2))
+    store.add(added)
+    store.mark_emptied({good.id})
+    assert store.records() == [replace(good, emptied=True), added]
+    assert json.loads(path.read_text())[: len(bad_rows)] == bad_rows
+
+
+def test_unreadable_file_reads_empty_and_is_never_replaced(tmp_path, item, monkeypatch):
+    path = tmp_path / "deletions.json"
+    path.write_text("[]")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", refuse)
+    store = DeletionStore(path)
+    assert store.records() == []
+    with pytest.raises(OSError):
+        store.add(rec(item("ep 01.mkv", 1)))
+    monkeypatch.undo()
+    assert path.read_text() == "[]"
+    assert list(tmp_path.glob("*.bad*")) == []

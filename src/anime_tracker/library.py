@@ -14,6 +14,9 @@ directories follow in name order, depth-first, applying the same rule.
 A disc folder emits exactly one ``kind="disc"`` item and is never
 descended into, so ``.m2ts`` streams are never listed as items.
 
+Deleted items (see ``deletions``) still count towards an entry's
+numbering; the Windows Recycle Bin is never searched.
+
 Progress is ``N.txt`` in the entry folder only (see :func:`parse_watched`).
 This module only reads it; the sole writer lives in ``tracking``.
 """
@@ -38,6 +41,9 @@ VIDEO_EXTS: frozenset[str] = frozenset(
 SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {".git", "__pycache__", ".venv", "node_modules", "CERTIFICATE"}
 )
+
+# The Windows Recycle Bin, at the top of every drive; matched in any case.
+RECYCLE_BIN_NAME = "$recycle.bin"
 
 ItemKind = Literal["file", "disc"]
 
@@ -67,10 +73,20 @@ class Entry:
     name: str
     items: list[PlayableItem] = field(default_factory=list)
     watched: int = 0
+    # Items the app deleted that still count towards numbering.
+    deleted: list[PlayableItem] = field(default_factory=list)
 
     @property
     def available(self) -> int:
         return len(self.items)
+
+    @property
+    def known(self) -> int:
+        return len(self.items) + len(self.deleted)
+
+    @property
+    def numbers(self) -> list[int]:
+        return number_items(self.items, self.deleted)
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +106,11 @@ def _natural_key(text: str):
 
 
 def _is_skipped_dir_name(name: str) -> bool:
-    return name.startswith(".") or name in SKIP_DIR_NAMES
+    return (
+        name.startswith(".")
+        or name in SKIP_DIR_NAMES
+        or name.casefold() == RECYCLE_BIN_NAME
+    )
 
 
 def _safe_size(path: Path) -> int:
@@ -165,6 +185,26 @@ def episode_number(filename: str) -> int | None:
     if match:
         return int(match.group(1))
     return None
+
+
+def _library_key(item: PlayableItem):
+    """Sort key giving the order of :func:`collect_entry_items`."""
+    parts = () if item.group == "." else item.group.split("/")
+    # A parent's tuple is a prefix of its children's, so it sorts first.
+    return (tuple((_natural_key(p), p) for p in parts), _sort_key(item))
+
+
+def number_items(items: list[PlayableItem], deleted: list[PlayableItem]) -> list[int]:
+    """The number of each of *items*: its parsed episode, else its 1-based
+    position among *items* and *deleted* together in library order."""
+    merged = sorted(
+        enumerate([*items, *deleted]), key=lambda pair: _library_key(pair[1])
+    )
+    position = {index: place for place, (index, _) in enumerate(merged, start=1)}
+    return [
+        item.episode if item.episode is not None else position[index]
+        for index, item in enumerate(items)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +370,11 @@ def _directly_contains_playable(directory: Path) -> bool:
 
 
 def _entry_dirs_under(
-    directory: Path, ancestors: frozenset[Path], *, include_self: bool = False
+    directory: Path,
+    ancestors: frozenset[Path],
+    keep: frozenset[Path],
+    *,
+    include_self: bool = False,
 ) -> list[Path]:
     found: list[Path] = []
     child_dirs: list[Path] = []
@@ -348,21 +392,31 @@ def _entry_dirs_under(
         if resolved in ancestors:
             continue
         next_ancestors = ancestors | {resolved}
-        if _directly_contains_playable(child):
+        if child in keep or _directly_contains_playable(child):
             found.append(child)
         else:
-            found.extend(_entry_dirs_under(child, next_ancestors, include_self=True))
+            found.extend(
+                _entry_dirs_under(child, next_ancestors, keep, include_self=True)
+            )
     if include_self and not child_dirs:
         found.append(directory)
     return found
 
 
-def discover_entries(root: Root) -> list[Entry]:
+def discover_entries(
+    root: Root, *, keep: frozenset[Path] = frozenset()
+) -> list[Entry]:
     """Entries under *root*, sorted by path. The root itself is never an
-    entry, and no entry is searched for beneath another entry."""
+    entry, and no entry is searched for beneath another entry.
+
+    Folders in *keep* count as entries even with nothing playable
+    directly inside.
+    """
     root_path = Path(root.path)
     entries: list[Entry] = []
-    for entry_dir in _entry_dirs_under(root_path, frozenset({_resolved(root_path)})):
+    for entry_dir in _entry_dirs_under(
+        root_path, frozenset({_resolved(root_path)}), keep
+    ):
         entries.append(
             Entry(
                 path=entry_dir,

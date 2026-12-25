@@ -450,3 +450,23 @@ def test_find_entry_by_path_outside_all_roots(lib_root, make_files, tmp_path):
     roots = [Root(path=str(lib_root), kind="completed")]
     assert find_entry_by_path(roots, str(tmp_path / "elsewhere")) is None
     assert find_entry_by_path([], str(lib_root / "Show")) is None
+
+
+def test_kept_folder_stays_an_entry_without_direct_episodes(lib_root, make_files):
+    make_files(lib_root, "Show/OVA/Show OVA - 01.mkv")
+    root = Root(path=str(lib_root), kind="completed")
+    assert [e.name for e in discover_entries(root)] == ["OVA"]
+    kept = discover_entries(root, keep=frozenset({lib_root / "Show"}))
+    assert [e.name for e in kept] == ["Show"]
+    assert kept[0].available == 1
+
+
+def test_recycle_bin_is_never_an_entry(lib_root, make_files):
+    make_files(lib_root, "$RECYCLE.BIN/S-1-5/$RABC.mkv", "$Recycle.Bin/x.mkv", "Show/ep 01.mkv")
+    assert [e.name for e in discover_entries(Root(path=str(lib_root), kind="completed"))] == ["Show"]
+
+
+def test_recycle_bin_inside_a_show_is_not_collected(lib_root, make_files):
+    make_files(lib_root, "Show/ep 01.mkv", "Show/$recycle.bin/$RABC.mkv")
+    entry = discover_entries(Root(path=str(lib_root), kind="completed"))[0]
+    assert [i.label for i in entry.items] == ["ep 01.mkv"]
