@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import time
@@ -12,6 +13,7 @@ import pytest
 from anime_tracker import app as app_module
 from anime_tracker.trash import LinuxTrash, TrashError
 from test_server import FakeClient, RecordingLauncher, meta
+from test_trash import nest
 
 CHANGED = "This file changed since the page loaded. Refresh and try again."
 DISC = "This show folder is itself a disc. Delete it from your file manager."
@@ -677,3 +679,59 @@ def test_empty_needs_json_confirmation(library, tmp_path, kwargs):
     assert resp.status_code == 400
     assert resp.get_json()["error"]
     assert (tmp_path / "Trash" / "files" / "Show - 01.mkv").is_file()
+
+
+@pytest.mark.parametrize("target", ["outside", "neighbour", "other record"])
+def test_edited_record_cannot_delete_another_file(
+    library, app_dirs, tmp_path, target
+):
+    http, _key = trashed_two(library)
+    files = tmp_path / "Trash" / "files"
+    if target == "outside":
+        victim = tmp_path / "precious.mkv"
+        victim.write_bytes(b"12345")
+    elif target == "neighbour":
+        victim = files / "unrelated.mkv"
+        victim.write_bytes(b"12345")
+    else:
+        victim = files / "Show - 02.mkv"
+    path = services_of(http).deletions._path
+    rows = json.loads(path.read_text())
+    rows[0]["copy"]["trashed_path"] = str(victim)
+    path.write_text(json.dumps(rows))
+
+    assert trash_of(http) == {"count": 1, "size": 5}
+    assert empty(http) == {"removed": 1, "freed": 5, "left": ["Show - 01.mkv"]}
+
+    assert (files / "Show - 01.mkv").is_file()
+    if target != "other record":
+        assert victim.read_bytes() == b"12345"
+
+
+def test_over_deep_copy_does_not_break_the_routes(library, tmp_path):
+    http, _key = trashed_two(library)
+    copy = tmp_path / "Trash" / "files" / "Show - 01.mkv"
+    copy.unlink()
+    folders = nest(copy)
+    try:
+        assert trash_of(http) == {"count": 1, "size": 5}
+        assert empty(http) == {"removed": 1, "freed": 5, "left": ["Show - 01.mkv"]}
+        assert copy.is_dir()
+    finally:
+        for folder in reversed(folders):
+            folder.rmdir()
+
+
+def test_symlinked_episode_counts_the_link_only(library, root, tmp_path):
+    target = tmp_path / "elsewhere.mkv"
+    target.write_bytes(b"x" * 1000)
+    (root / "Show").mkdir()
+    link(root / "Show" / "Show - 02.mkv", target)
+    http, key = library("Show/Show - 01.mkv")
+    delete_labels(http, key, "Show - 02.mkv")
+    (record,) = services_of(http).deletions.records()
+    assert record.copy.size != record.size
+
+    assert trash_of(http) == {"count": 1, "size": record.copy.size}
+    assert empty(http) == {"removed": 1, "freed": record.copy.size, "left": []}
+    assert target.read_bytes() == b"x" * 1000

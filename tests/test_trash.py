@@ -1,6 +1,7 @@
 import ctypes
 import os
 import struct
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -586,7 +587,7 @@ def test_making_writable_never_touches_a_symlink_target(tmp_path):
 def test_both_trashes_share_the_status_check(tmp_path, monkeypatch):
     seen = []
     monkeypatch.setattr("anime_tracker.trash._copy_status",
-                        lambda copy, read_info: seen.append(copy) or "gone")
+                        lambda copy, read_info, paired: seen.append(copy) or "gone")
     copy = TrashedCopy("x", "y", "z", "1", 1)
     assert LinuxTrash(home_trash=tmp_path).status(copy) == "gone"
     assert WindowsTrash().status(copy) == "gone"
@@ -614,3 +615,93 @@ def test_windows_partly_recycled_folder_is_reported(tmp_path, monkeypatch, unrea
     assert "It was left in place" not in message
     assert str(tmp_path) not in message
     assert kept.exists()
+
+
+# --- the two paths of a copy must belong together ------------------------
+
+
+@pytest.fixture(params=["linux", "windows"])
+def trashed(request, tmp_path):
+    """``(trash, copy, folder of the trashed item)`` for each trash class."""
+    src = make(tmp_path / "lib" / "ep.mkv")
+    if request.param == "linux":
+        trash = LinuxTrash(home_trash=tmp_path / "Trash", uid=1000)
+    else:
+        trash = windows(*fake_bin(tmp_path))
+    copy = trash.move(src)
+    assert trash.status(copy) == "present"
+    return trash, copy, Path(copy.trashed_path).parent
+
+
+@pytest.mark.parametrize("where", ["outside", "neighbour", "dotdot", "relative"])
+def test_unpaired_trashed_path_is_never_purged(
+    trashed, tmp_path, monkeypatch, where
+):
+    trash, copy, folder = trashed
+    name = Path(copy.trashed_path).name
+    if where == "outside":
+        victim = other = make(tmp_path / "keep" / "precious.mkv")
+    elif where == "neighbour":
+        victim = other = make(folder / "$ROTHER.mkv")
+    elif where == "dotdot":
+        victim = Path(copy.trashed_path)
+        other = f"{folder}/../{folder.name}/{name}"
+    else:
+        victim = Path(copy.trashed_path)
+        monkeypatch.chdir(folder.parent)
+        other = f"{folder.name}/{name}"
+    wrong = replace(copy, trashed_path=str(other))
+    if where == "relative":
+        relative_info = os.path.relpath(copy.info_path)
+        wrong = replace(wrong, info_path=relative_info)
+
+    assert trash.status(wrong) == "unknown"
+    assert trash.purge(wrong) is False
+    assert victim.read_bytes() == b"video"
+
+
+@pytest.mark.parametrize("trashed_name, info_name", [
+    ("files/ep.mkv", "files/ep.mkv.trashinfo"),  # wrong info folder
+    ("other/ep.mkv", "info/ep.mkv.trashinfo"),  # wrong files folder
+])
+def test_linux_pair_needs_the_trash_layout(home, tmp_path, trashed_name, info_name):
+    copy = home.move(make(tmp_path / "lib" / "ep.mkv"))
+    wrong_trashed = make(tmp_path / "Trash" / trashed_name)
+    wrong_info = make(
+        tmp_path / "Trash" / info_name, Path(copy.info_path).read_bytes()
+    )
+    wrong = replace(
+        copy, trashed_path=str(wrong_trashed), info_path=str(wrong_info)
+    )
+    assert home.status(wrong) == "unknown"
+    assert home.purge(wrong) is False
+    assert wrong_trashed.exists()
+
+
+def test_home_trash_spelled_with_dot_dot_still_pairs(tmp_path):
+    (tmp_path / "sub").mkdir()
+    trash = LinuxTrash(home_trash=tmp_path / "sub" / ".." / "Trash", uid=1000)
+    copy = trash.move(make(tmp_path / "lib" / "ep.mkv"))
+    assert trash.purge(copy) is True
+
+
+def nest(path: Path, depth: int = 1200) -> list[Path]:
+    """Make folders *depth* deep at *path*; returned deepest last."""
+    folders = [path]
+    for _ in range(depth):
+        folders.append(folders[-1] / "d")
+    for folder in folders:
+        folder.mkdir()
+    return folders
+
+
+def test_over_deep_folder_is_unknown(home, tmp_path):
+    copy = home.move(make(tmp_path / "lib" / "ep.mkv"))
+    Path(copy.trashed_path).unlink()
+    folders = nest(Path(copy.trashed_path))
+    try:
+        assert home.status(copy) == "unknown"
+        assert home.purge(copy) is False
+    finally:
+        for folder in reversed(folders):
+            folder.rmdir()

@@ -12,7 +12,8 @@ Safety rules:
   :class:`TrashError` is raised and the item stays where it was. Windows
   is asked to recycle only where it is expected not to delete for good.
 - ``purge`` removes only a copy that still matches what ``move``
-  recorded (info file path and date, size).
+  recorded (info file path and date, size), and only when the item and
+  info paths are the two halves of one trash entry.
 - Symlinks are moved and unlinked as links, never followed.
 
 Constructing a trash object does no filesystem work.
@@ -166,24 +167,48 @@ def _read_info(path: Path) -> tuple[str, str] | None:
     return fields["Path"], fields["DeletionDate"]
 
 
+def _linux_paired(trashed: Path, info: Path) -> bool:
+    """``<trash>/files/<name>`` with ``<trash>/info/<name>.trashinfo``."""
+    return (
+        (trashed.parent.name, info.parent.name) == ("files", "info")
+        and trashed.parent.parent == info.parent.parent
+        and info.name == f"{trashed.name}.trashinfo"
+    )
+
+
+def _windows_paired(trashed: Path, info: Path) -> bool:
+    """``$R<rest>`` with ``$I<rest>`` in the same folder."""
+    return (
+        trashed.parent == info.parent
+        and (trashed.name[:2].upper(), info.name[:2].upper()) == ("$R", "$I")
+        and trashed.name[2:] == info.name[2:]
+    )
+
+
 def _copy_status(
     copy: TrashedCopy,
     read_info: Callable[[Path], tuple[str, str] | None],
+    paired: Callable[[Path, Path], bool],
 ) -> CopyStatus:
     """The state of *copy*; the gate before any permanent deletion.
 
     ``read_info`` returns the ``(original path, deletion stamp)`` that
-    an info file states, or None if it cannot be read.
+    an info file states, or None if it cannot be read. ``paired`` says
+    whether an item path and an info path belong to one trash entry.
     """
-    if copy.trashed_path is None:
+    if copy.trashed_path is None or copy.info_path is None:
+        return "unknown"
+    # Before touching either path: the records could have been edited.
+    paths = Path(copy.trashed_path), Path(copy.info_path)
+    if not all(p.is_absolute() and ".." not in p.parts for p in paths):
+        return "unknown"
+    if not paired(*paths):
         return "unknown"
     try:
         os.lstat(copy.trashed_path)
     except (FileNotFoundError, NotADirectoryError):
         return "gone"
     except OSError:
-        return "unknown"
-    if copy.info_path is None:
         return "unknown"
     info = read_info(Path(copy.info_path))
     if info is None:
@@ -194,7 +219,7 @@ def _copy_status(
     # the system recorded, which may be counted differently.
     try:
         size = path_size(Path(copy.trashed_path))
-    except OSError:
+    except (OSError, RecursionError):  # RecursionError: folders too deep
         return "unknown"
     return "present" if size == copy.size else "unknown"
 
@@ -272,6 +297,8 @@ class LinuxTrash:
             trash, original = self._trash_for(source)
             for folder in (trash / "files", trash / "info"):
                 folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if ".." in trash.parts:  # status() accepts no ".." in records
+                trash = trash.resolve()
             target, info, fd = _reserve_name(trash, source.name)
             info_original = quote(os.fsencode(original), safe="/")
             stamp = self._clock().strftime("%Y-%m-%dT%H:%M:%S")
@@ -328,7 +355,7 @@ class LinuxTrash:
 
     def status(self, copy: TrashedCopy) -> CopyStatus:
         """Whether *copy* is still in the trash as it was put there."""
-        return _copy_status(copy, _read_info)
+        return _copy_status(copy, _read_info, _linux_paired)
 
     def purge(self, copy: TrashedCopy) -> bool:
         """Permanently remove *copy*; True only if it was and now is not."""
@@ -706,7 +733,7 @@ class WindowsTrash:
 
     def status(self, copy: TrashedCopy) -> CopyStatus:
         """Whether *copy* is still in the Recycle Bin as it was put there."""
-        return _copy_status(copy, _read_recycle_stamp)
+        return _copy_status(copy, _read_recycle_stamp, _windows_paired)
 
     def purge(self, copy: TrashedCopy) -> bool:
         """Permanently remove *copy*; True only if it was and now is not."""

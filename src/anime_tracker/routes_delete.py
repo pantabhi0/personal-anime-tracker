@@ -126,7 +126,10 @@ def _trashed(services: TrackerServices) -> tuple[list[list], list]:
             present.setdefault(record.copy.trashed_path, []).append(record)
         elif status == "unknown":
             unknown.append(record)
-    unknown = [r for r in unknown if r.copy.trashed_path not in present]
+    found = {(r.copy.trashed_path, r.copy.info_path) for r, *_ in present.values()}
+    unknown = [
+        r for r in unknown if (r.copy.trashed_path, r.copy.info_path) not in found
+    ]
     return list(present.values()), unknown
 
 
@@ -145,7 +148,7 @@ def _empty(services: TrackerServices) -> dict:
             left.append(record.label)
             continue
         removed += 1
-        freed += record.size
+        freed += record.copy.size  # what the trash held: a link is small
         try:
             services.deletions.mark_emptied({r.id for r in records})
         except OSError:
@@ -174,7 +177,7 @@ def register(app, services: TrackerServices) -> None:
     @bp.get("/api/trash")
     def trash_summary():
         present, _unknown = _trashed(services)
-        size = sum(records[0].size for records in present)
+        size = sum(records[0].copy.size for records in present)
         return jsonify({"count": len(present), "size": size})
 
     @bp.post("/api/trash/empty")
