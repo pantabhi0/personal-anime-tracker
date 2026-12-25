@@ -1,15 +1,18 @@
 """Move items to the system trash, recognise them later, and purge them.
 
 Linux follows the freedesktop.org trash specification directly, so
-trashed items show up in the desktop file manager.
+trashed items show up in the desktop file manager. Windows asks the
+shell to recycle, then finds the item again through the Recycle Bin's
+``$I`` record files.
 
 Safety rules:
 
 - Nothing is ever copied and deleted: an item goes to the trash of its
-  own drive by a single ``os.rename``. If that fails, :class:`TrashError`
-  is raised and the item stays where it was.
-- :meth:`LinuxTrash.purge` removes only a copy that still matches what
-  :meth:`LinuxTrash.move` recorded (info file path and date, size).
+  own drive (on Linux by a single ``os.rename``). If that fails,
+  :class:`TrashError` is raised and the item stays where it was. Windows
+  is asked to recycle only where it is expected not to delete for good.
+- ``purge`` removes only a copy that still matches what ``move``
+  recorded (info file path and date, size).
 - Symlinks are moved and unlinked as links, never followed.
 
 Constructing a trash object does no filesystem work.
@@ -17,13 +20,16 @@ Constructing a trash object does no filesystem work.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import stat
+import struct
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 from urllib.parse import quote
 
@@ -31,12 +37,63 @@ from urllib.parse import quote
 # 255-byte file name limit.
 _MAX_NAME_BYTES = 255 - len(".trashinfo")
 
+# Win32 values (shellapi.h, fileapi.h).
+_FO_DELETE = 0x3
+_FOF_SILENT = 0x4
+_FOF_NOCONFIRMATION = 0x10
+_FOF_ALLOWUNDO = 0x40
+_FOF_NOERRORUI = 0x400
+_FOF_WANTNUKEWARNING = 0x4000
+_RECYCLE_FLAGS = (
+    _FOF_ALLOWUNDO
+    | _FOF_NOCONFIRMATION
+    | _FOF_SILENT
+    | _FOF_NOERRORUI
+    | _FOF_WANTNUKEWARNING
+)
+_DRIVE_FIXED = 3
+_MAX_PATH = 260
+_BITBUCKET_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume"
+)
+
+
+# Fixed-width field types: ctypes.wintypes has other sizes off Windows.
+# shellapi.h packs its structures to 1 byte on 32-bit Windows only.
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        _pack_ = 1
+        _layout_ = "ms"
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("wFunc", ctypes.c_uint32),
+        ("pFrom", ctypes.c_void_p),
+        ("pTo", ctypes.c_void_p),
+        ("fFlags", ctypes.c_uint16),
+        ("fAnyOperationsAborted", ctypes.c_int32),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", ctypes.c_void_p),
+    ]
+
+
+class _SHQUERYRBINFO(ctypes.Structure):
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        _pack_ = 1
+        _layout_ = "ms"
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("i64Size", ctypes.c_int64),
+        ("i64NumItems", ctypes.c_int64),
+    ]
+
 __all__ = [
     "TrashError",
     "TrashedCopy",
     "CopyStatus",
     "path_size",
+    "parse_recycle_info",
     "LinuxTrash",
+    "WindowsTrash",
     "default_trash",
 ]
 
@@ -263,19 +320,309 @@ class LinuxTrash:
         """Permanently remove *copy*; True only if it was and now is not."""
         if self.status(copy) != "present":
             return False
-        target = Path(copy.trashed_path)
+        return _remove_copy(copy)
+
+
+def _remove_copy(copy: TrashedCopy) -> bool:
+    """Permanently remove a copy already confirmed to be present."""
+    target = Path(copy.trashed_path)
+    try:
+        if stat.S_ISDIR(os.lstat(target).st_mode):
+            shutil.rmtree(target)  # never follows symlinks
+        else:
+            os.unlink(target)
+    except OSError:
+        return False  # keep the info file so the item stays listed
+    # Content first, then info: a leftover info file is harmless.
+    _unlink_quietly(Path(copy.info_path))
+    return True
+
+
+def parse_recycle_info(data: bytes) -> tuple[str, int, int] | None:
+    """``(original path, size, FILETIME)`` of a ``$I`` file, or None."""
+    if len(data) < 24:
+        return None
+    version, size, filetime = struct.unpack_from("<qqq", data)
+    if version == 1:
+        raw = data[24 : 24 + 520]
+        if len(raw) != 520:
+            return None
+    elif version == 2 and len(data) >= 28:
+        (count,) = struct.unpack_from("<i", data, 24)
+        raw = data[28 : 28 + count * 2] if count > 0 else b""
+        if len(raw) != count * 2:
+            return None
+    else:
+        return None
+    # surrogatepass: Windows allows unpaired surrogates in file names.
+    try:
+        original = raw.decode("utf-16-le", "surrogatepass").split("\0", 1)[0]
+    except UnicodeDecodeError:
+        return None
+    return (original, size, filetime) if original else None
+
+
+def _read_recycle_info(path: Path) -> tuple[str, int, int] | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return parse_recycle_info(data)
+
+
+def _readable_subfolders(folder: Path) -> list[Path]:
+    """The subfolders of *folder* that this user may list."""
+    found = []
+    try:
+        with os.scandir(folder) as children:
+            candidates = [Path(c.path) for c in children if c.is_dir()]
+    except OSError:
+        return []
+    for candidate in sorted(candidates):
         try:
-            if stat.S_ISDIR(os.lstat(target).st_mode):
-                shutil.rmtree(target)  # never follows symlinks
-            else:
-                os.unlink(target)
+            with os.scandir(candidate):
+                found.append(candidate)
+        except PermissionError:
+            pass  # another user's Recycle Bin
+    return found
+
+
+def _check_recyclable(
+    path: str,
+    size: int,
+    root: str,
+    *,
+    drive_type: Callable[[str], int],
+    has_bin: Callable[[str], bool],
+    bin_settings: Callable[[str], tuple[int | None, int | None]],
+) -> str | None:
+    """Why recycling *path* might delete it for good, or None if safe.
+
+    The probes take the drive root. ``bin_settings`` returns
+    ``(NukeOnDelete, MaxCapacity in MB)``, None where not set. A probe
+    that raises ``OSError`` refuses: safety could not be confirmed.
+    """
+    name = PureWindowsPath(path).name
+    # Windows counts UTF-16 units, not characters.
+    if len(path.encode("utf-16-le", "surrogatepass")) // 2 >= _MAX_PATH:
+        return (
+            f"The path of “{name}” is too long for the Recycle Bin. "
+            "It was left in place."
+        )
+    try:
+        if drive_type(root) != _DRIVE_FIXED or not has_bin(root):
+            return "This drive has no Recycle Bin. The file was left in place."
+        nuke, capacity = bin_settings(root)
+    except OSError:
+        return (
+            "Could not check the Recycle Bin of this drive. "
+            "The file was left in place."
+        )
+    if nuke == 1:
+        return (
+            "The Recycle Bin is turned off for this drive. "
+            "The file was left in place."
+        )
+    if capacity is not None and capacity * 1024 * 1024 < size:
+        return (
+            f"“{name}” is larger than the Recycle Bin of this drive. "
+            "It was left in place."
+        )
+    return None
+
+
+# The functions below call Windows and cannot run elsewhere.
+
+
+def _drive_type(root: str) -> int:
+    function = ctypes.windll.kernel32.GetDriveTypeW
+    function.argtypes = [ctypes.c_wchar_p]
+    function.restype = ctypes.c_uint32
+    return function(root)
+
+
+def _has_recycle_bin(root: str) -> bool:
+    function = ctypes.windll.shell32.SHQueryRecycleBinW
+    function.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(_SHQUERYRBINFO)]
+    function.restype = ctypes.c_int32  # HRESULT, checked here
+    info = _SHQUERYRBINFO(cbSize=ctypes.sizeof(_SHQUERYRBINFO))
+    return function(root, ctypes.byref(info)) == 0  # S_OK
+
+
+def _bin_settings(root: str) -> tuple[int | None, int | None]:
+    """The user's Recycle Bin settings for the drive at *root*."""
+    import winreg
+
+    function = ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW
+    function.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    function.restype = ctypes.c_int32  # BOOL
+    volume = ctypes.create_unicode_buffer(50)
+    if not function(root, volume, len(volume)):
+        raise OSError("GetVolumeNameForVolumeMountPointW failed")
+    # "\\?\Volume{guid}\" -> "{guid}"
+    guid = volume.value[volume.value.index("{") : volume.value.index("}") + 1]
+
+    values: list[int | None] = [None, None]
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, f"{_BITBUCKET_KEY}\\{guid}"
+        ) as key:
+            for index, name in enumerate(("NukeOnDelete", "MaxCapacity")):
+                try:
+                    values[index] = winreg.QueryValueEx(key, name)[0]
+                except FileNotFoundError:
+                    pass
+    except FileNotFoundError:
+        pass  # no settings of its own: the Recycle Bin is on
+    return values[0], values[1]
+
+
+def _default_preflight(path: Path, size: int) -> str | None:
+    return _check_recyclable(
+        str(path),
+        size,
+        path.anchor,
+        drive_type=_drive_type,
+        has_bin=_has_recycle_bin,
+        bin_settings=_bin_settings,
+    )
+
+
+def _double_null(path: str) -> ctypes.Array:
+    """*path* as the double-null-terminated list SHFileOperationW reads."""
+    return ctypes.create_unicode_buffer(path + "\0")  # adds the second null
+
+
+def _default_recycle(path: str) -> None:
+    function = ctypes.windll.shell32.SHFileOperationW
+    function.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
+    function.restype = ctypes.c_int
+    source = _double_null(path)
+    operation = _SHFILEOPSTRUCTW(
+        wFunc=_FO_DELETE,
+        pFrom=ctypes.cast(source, ctypes.c_void_p),
+        fFlags=_RECYCLE_FLAGS,
+    )
+    result = function(ctypes.byref(operation))
+    if result or operation.fAnyOperationsAborted:
+        raise OSError(f"SHFileOperationW failed (code {result:#x})")
+
+
+def _default_bin_dirs(path: Path) -> list[Path]:
+    return _readable_subfolders(Path(path.anchor) / "$Recycle.Bin")
+
+
+class WindowsTrash:
+    """The Windows Recycle Bin."""
+
+    def __init__(
+        self,
+        *,
+        recycle: Callable[[str], None] | None = None,
+        preflight: Callable[[Path, int], str | None] | None = None,
+        bin_dirs: Callable[[Path], list[Path]] | None = None,
+    ) -> None:
+        self._recycle = recycle or _default_recycle
+        self._preflight = preflight or _default_preflight
+        self._bin_dirs = bin_dirs or _default_bin_dirs
+
+    def move(self, path: Path) -> TrashedCopy:
+        """Send the file or folder *path* to its drive's Recycle Bin."""
+        path = Path(path)
+        failed = (
+            f"Could not move “{path.name}” to the Recycle Bin. "
+            "It was left in place."
+        )
+        try:
+            # The shell deletes relative paths for good: pass a full one.
+            source = path.parent.resolve() / path.name
+            size = path_size(source)
+            refusal = self._preflight(source, size)
+        except OSError as exc:
+            raise TrashError(failed) from exc
+        if refusal is not None:
+            raise TrashError(refusal)
+
+        before = set(self._records(source))
+        failure = None
+        try:
+            self._recycle(str(source))
+        except OSError as exc:
+            failure = exc
+        if os.path.lexists(source):
+            raise TrashError(failed) from failure
+
+        # The file has gone: from here on, report it as trashed.
+        wanted = str(source).lower()
+        matches = []
+        for record in self._records(source):
+            if record in before:
+                continue
+            info = _read_recycle_info(record)
+            if info is not None and info[0].lower() == wanted:
+                matches.append((info[2], record, info[0]))
+        if not matches:
+            return TrashedCopy(None, None, str(source), "", size)
+        filetime, record, original = max(matches)
+        content = record.with_name("$R" + record.name[2:])
+        return TrashedCopy(
+            str(content), str(record), original, str(filetime), size
+        )
+
+    def _records(self, source: Path) -> list[Path]:
+        """The ``$I`` files of the Recycle Bin that would hold *source*."""
+        records: list[Path] = []
+        try:
+            folders = self._bin_dirs(source)
         except OSError:
-            return False  # keep the info file so the item stays listed
-        # Content first, then info: a leftover info file is harmless.
-        _unlink_quietly(Path(copy.info_path))
-        return True
+            return records
+        for folder in folders:
+            try:
+                with os.scandir(folder) as children:
+                    records.extend(
+                        Path(c.path)
+                        for c in children
+                        if c.name.upper().startswith("$I")
+                    )
+            except OSError:
+                pass
+        return records
+
+    def status(self, copy: TrashedCopy) -> CopyStatus:
+        """Whether *copy* is still in the Recycle Bin as it was put there."""
+        if copy.trashed_path is None:
+            return "unknown"
+        try:
+            os.lstat(copy.trashed_path)
+        except (FileNotFoundError, NotADirectoryError):
+            return "gone"
+        except OSError:
+            return "unknown"
+        if copy.info_path is None:
+            return "unknown"
+        info = _read_recycle_info(Path(copy.info_path))
+        if info is None:
+            return "unknown"
+        original, _, filetime = info
+        if (original, str(filetime)) != (copy.info_original, copy.stamp):
+            return "gone"  # the name now belongs to another item
+        # The size Windows recorded may be counted differently, so
+        # compare the content with the size measured before the move.
+        try:
+            size = path_size(Path(copy.trashed_path))
+        except OSError:
+            return "unknown"
+        return "present" if size == copy.size else "unknown"
+
+    def purge(self, copy: TrashedCopy) -> bool:
+        """Permanently remove *copy*; True only if it was and now is not."""
+        if self.status(copy) != "present":
+            return False
+        return _remove_copy(copy)
 
 
-def default_trash() -> LinuxTrash:
+def default_trash() -> LinuxTrash | WindowsTrash:
     """The trash of the system the app is running on."""
+    if sys.platform == "win32":
+        return WindowsTrash()
     return LinuxTrash()

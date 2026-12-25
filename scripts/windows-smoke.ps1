@@ -439,6 +439,83 @@ print("PASS: probe explorer reveal argv is [stub explorer.exe, /select,, episode
         $env:ANIME_TRACKER_DATA_DIR = $DataDir
     }
 
+    # --- Recycle Bin (real Win32 calls, files from the sandbox only) ------------
+    # An unrelated file is recycled by .NET first, to prove that purging ours
+    # leaves other Recycle Bin items alone. Names carry a per-run stamp because
+    # the Recycle Bin keeps items from earlier runs.
+    Write-Host "`n-- Recycle Bin"
+    $RecycleDir = Join-Path $SmokeRoot "recycle"
+    New-Item -ItemType Directory -Force -Path $RecycleDir | Out-Null
+    $stamp = (Get-Date).Ticks
+    $UnrelatedFile = Join-Path $RecycleDir "smoke unrelated $stamp.mkv"
+    $TrashFile = Join-Path $RecycleDir ("smoke " + [char]0x00E9 + "pisode $stamp.mkv")
+    $RestoreName = "smoke restore me $stamp.mkv"
+    $RestoreFile = Join-Path $RecycleDir $RestoreName
+    foreach ($f in @($UnrelatedFile, $TrashFile, $RestoreFile)) {
+        "fake episode" | Set-Content -LiteralPath $f
+    }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($UnrelatedFile, "OnlyErrorDialogs", "SendToRecycleBin")
+    Assert-True (-not (Test-Path -LiteralPath $UnrelatedFile)) "unrelated file recycled by .NET"
+
+    $RecycleProbe = Join-Path $SmokeRoot "recycle-probe.py"
+    @"
+import os
+from pathlib import Path
+from anime_tracker.trash import default_trash, parse_recycle_info
+
+def check(ok, what):
+    if not ok:
+        raise SystemExit("FAIL: probe " + what)
+    print("PASS: probe " + what)
+
+def has_record(path):
+    wanted = str(path.parent.resolve() / path.name).lower()
+    bin_root = Path(path.anchor) / "`$Recycle.Bin"
+    for folder in bin_root.iterdir():
+        try:
+            records = [p for p in folder.iterdir() if p.name.upper().startswith("`$I")]
+        except OSError:
+            continue
+        for record in records:
+            info = parse_recycle_info(record.read_bytes())
+            if info and info[0].lower() == wanted:
+                return True
+    return False
+
+unrelated = Path(os.environ["SMOKE_UNRELATED"])
+target = Path(os.environ["SMOKE_TRASH"])
+restore = Path(os.environ["SMOKE_RESTORE"])
+trash = default_trash()
+check(type(trash).__name__ == "WindowsTrash", "default_trash is the Recycle Bin")
+check(has_record(unrelated), "unrelated file has a Recycle Bin record")
+
+copy = trash.move(target)
+check(not target.exists(), "move removed the original")
+check(trash.status(copy) == "present", "status is present")
+check(trash.purge(copy) is True, "purge returned True")
+check(trash.status(copy) == "gone", "status is gone after purge")
+check(has_record(unrelated), "unrelated record survived the purge")
+
+left = trash.move(restore)
+check(trash.status(left) == "present", "file left for the manual restore is present")
+"@ | Set-Content $RecycleProbe -Encoding ASCII
+
+    $env:SMOKE_UNRELATED = $UnrelatedFile
+    $env:SMOKE_TRASH = $TrashFile
+    $env:SMOKE_RESTORE = $RestoreFile
+    try {
+        $recycleOut = @(& uv run --project $Staging python $RecycleProbe)
+        $recycleExit = $LASTEXITCODE
+    } finally {
+        Remove-Item Env:SMOKE_UNRELATED -ErrorAction SilentlyContinue
+        Remove-Item Env:SMOKE_TRASH -ErrorAction SilentlyContinue
+        Remove-Item Env:SMOKE_RESTORE -ErrorAction SilentlyContinue
+    }
+    $recycleOut | ForEach-Object { Write-Host $_ }
+    Assert-True ($recycleExit -eq 0) "Recycle Bin probe exited 0"
+    Write-Host "MANUAL: restore `"$RestoreName`" from the Recycle Bin and confirm it returns to $RecycleDir"
+
     # --- Optional live AniList check (warn-only, network-dependent) ------------
     if (-not $SkipAniList) {
         Write-Host "`n-- Optional live AniList check (warn-only)"

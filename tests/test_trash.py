@@ -1,10 +1,20 @@
+import ctypes
+import os
+import struct
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 
-from anime_tracker.trash import LinuxTrash, TrashError
+from anime_tracker import trash as trash_module
+from anime_tracker.trash import (
+    LinuxTrash,
+    TrashError,
+    WindowsTrash,
+    default_trash,
+    parse_recycle_info,
+)
 
 WHEN = datetime(2026, 12, 25, 18, 30, 0)
 
@@ -182,3 +192,266 @@ def test_long_names_are_shortened_inside_the_trash(home, tmp_path, name, ending)
         assert home.status(copy) == "present"
     assert " 2" in Path(copies[1].trashed_path).name
     assert all(home.purge(copy) for copy in copies)
+
+
+# --- Windows Recycle Bin -------------------------------------------------
+
+
+def info_v2(original: str, filetime: int, size: int = 5) -> bytes:
+    return (struct.pack("<qqq", 2, size, filetime)
+            + struct.pack("<i", len(original) + 1)
+            + (original + "\0").encode("utf-16-le"))
+
+
+def fake_bin(tmp_path, *, record=lambda original: original, filetime=2000):
+    """A Recycle Bin folder and a ``recycle`` that fills it as Windows does."""
+    folder = tmp_path / "bin" / "S-1-5"
+
+    def recycle(path: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        os.rename(path, folder / "$RABC123.mkv")
+        (folder / "$IABC123.mkv").write_bytes(info_v2(record(path), filetime))
+
+    return folder, recycle
+
+
+def windows(folder, recycle, **kwargs) -> WindowsTrash:
+    kwargs.setdefault("preflight", lambda path, size: None)
+    kwargs.setdefault("bin_dirs", lambda path: [folder] if folder.is_dir() else [])
+    return WindowsTrash(recycle=recycle, **kwargs)
+
+
+def test_parse_recycle_info_versions():
+    path = "D:\\Anime\\Show é\\ep.mkv"
+    head = lambda v: struct.pack("<qqq", v, 5, 1234)
+    v1 = head(1) + path.encode("utf-16-le").ljust(520, b"\0")
+    v2 = head(2) + struct.pack("<i", len(path) + 1) + (path + "\0").encode("utf-16-le")
+    assert parse_recycle_info(v1) == parse_recycle_info(v2) == (path, 5, 1234)
+    assert parse_recycle_info(b"junk") is None
+
+
+@pytest.mark.parametrize("data", [
+    b"",
+    struct.pack("<qqq", 3, 5, 1) + bytes(520),  # unknown version
+    struct.pack("<qqq", 1, 5, 1) + bytes(100),  # version 1 cut short
+    struct.pack("<qqq", 1, 5, 1) + bytes(520),  # empty path
+    struct.pack("<qqq", 2, 5, 1),  # no character count
+    struct.pack("<qqqi", 2, 5, 1, 50) + bytes(10),  # path cut short
+    struct.pack("<qqqi", 2, 5, 1, -4) + bytes(10),
+])
+def test_parse_recycle_info_rejects_malformed(data):
+    assert parse_recycle_info(data) is None
+
+
+def test_windows_move_status_purge_leaves_unrelated(tmp_path):
+    src = make(tmp_path / "lib" / "ep.mkv")
+    folder, recycle = fake_bin(tmp_path, record=str.upper)
+    unrelated_r = make(folder / "$ROLD.mkv")
+    unrelated_i = folder / "$IOLD.mkv"
+    # Same path and newer than the new record, but there before the call.
+    unrelated_i.write_bytes(info_v2(str(src), 9000))
+    trash = windows(folder, recycle)
+
+    copy = trash.move(src)
+    assert not src.exists()
+    assert Path(copy.trashed_path).name == "$RABC123.mkv"
+    assert Path(copy.info_path).name == "$IABC123.mkv"
+    assert (copy.info_original, copy.stamp, copy.size) == (str(src).upper(), "2000", 5)
+    assert trash.status(copy) == "present"
+    assert trash.purge(copy) is True
+    assert trash.status(copy) == "gone"
+    assert not Path(copy.info_path).exists()
+    assert unrelated_r.exists() and unrelated_i.exists()
+
+
+def test_windows_newest_new_matching_record_wins(tmp_path):
+    src = make(tmp_path / "lib" / "ep.mkv")
+    folder, recycle = fake_bin(tmp_path)
+
+    def recycle_among_others(path):
+        recycle(path)
+        (folder / "$IOLDER.mkv").write_bytes(info_v2(path, 1000))
+        (folder / "$IOTHER.mkv").write_bytes(info_v2(path + ".x", 3000))
+        (folder / "$IJUNK.mkv").write_bytes(b"junk")
+
+    copy = windows(folder, recycle_among_others).move(src)
+    assert Path(copy.info_path).name == "$IABC123.mkv"
+
+
+def test_windows_preflight_refusal_keeps_file(tmp_path):
+    src = make(tmp_path / "lib" / "ep.mkv")
+    seen, calls = [], []
+
+    def refuse(path, size):
+        seen.append((path, size))
+        return "This drive has no Recycle Bin."
+
+    trash = WindowsTrash(recycle=calls.append, preflight=refuse, bin_dirs=lambda p: [])
+    with pytest.raises(TrashError, match="^This drive has no Recycle Bin.$"):
+        trash.move(src)
+    assert seen == [(src, 5)]
+    assert src.exists() and calls == []
+
+
+def test_windows_unfindable_copy_is_unknown(tmp_path):
+    src = make(tmp_path / "lib" / "ep.mkv")
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle, bin_dirs=lambda p: [])
+    copy = trash.move(src)
+    assert copy.trashed_path is None and copy.info_path is None
+    assert trash.status(copy) == "unknown"
+    assert trash.purge(copy) is False
+    assert (folder / "$RABC123.mkv").exists()
+
+
+@pytest.mark.parametrize("error", [None, OSError("SHFileOperationW failed")])
+def test_windows_file_still_there_raises(tmp_path, error):
+    src = make(tmp_path / "lib" / "ep.mkv")
+
+    def recycle(path):
+        if error:
+            raise error
+
+    with pytest.raises(TrashError) as err:
+        windows(tmp_path / "bin", recycle).move(src)
+    assert "left in place" in str(err.value)
+    assert str(tmp_path) not in str(err.value)
+    assert src.exists()
+
+
+def test_windows_error_after_the_file_left_still_finds_the_copy(tmp_path):
+    src = make(tmp_path / "lib" / "ep.mkv")
+    folder, recycle = fake_bin(tmp_path)
+
+    def recycle_then_fail(path):
+        recycle(path)
+        raise OSError("aborted")
+
+    trash = windows(folder, recycle_then_fail)
+    assert trash.status(trash.move(src)) == "present"
+
+
+@pytest.mark.parametrize("fails", ["missing", "preflight", "bin_dirs"])
+def test_windows_system_errors(tmp_path, fails):
+    src = tmp_path / "lib" / "ep.mkv"
+    if fails != "missing":
+        make(src)
+    calls = []
+
+    def boom(*_args):
+        raise PermissionError(13, "Permission denied", str(src))
+
+    trash = WindowsTrash(
+        recycle=calls.append,
+        preflight=boom if fails == "preflight" else lambda p, s: None,
+        bin_dirs=boom if fails == "bin_dirs" else lambda p: [],
+    )
+    with pytest.raises(TrashError) as err:
+        trash.move(src)
+    assert str(tmp_path) not in str(err.value)
+    # A bin that cannot be listed does not block; the recycle call decides.
+    assert len(calls) == (1 if fails == "bin_dirs" else 0)
+
+
+@pytest.mark.parametrize("damage, expected", [
+    (lambda r, i: r.write_bytes(b"something else"), "unknown"),
+    (lambda r, i: i.unlink(), "unknown"),
+    (lambda r, i: i.write_bytes(b"junk"), "unknown"),
+    (lambda r, i: i.write_bytes(info_v2("D:\\other.mkv", 2000)), "gone"),
+    (lambda r, i: i.write_bytes(info_v2(str(r), 2001)), "gone"),
+    (lambda r, i: r.unlink(), "gone"),
+])
+def test_windows_changed_copy_is_not_purged(tmp_path, damage, expected):
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle)
+    copy = trash.move(make(tmp_path / "lib" / "ep.mkv"))
+    damage(Path(copy.trashed_path), Path(copy.info_path))
+    existed = Path(copy.trashed_path).exists()
+    assert trash.status(copy) == expected
+    assert trash.purge(copy) is False
+    assert Path(copy.trashed_path).exists() == existed
+
+
+def test_windows_folder_is_purged_whole(tmp_path):
+    make(tmp_path / "lib" / "Disc 1" / "BDMV" / "index.bdmv", b"abc")
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle)
+    copy = trash.move(tmp_path / "lib" / "Disc 1")
+    assert copy.size == 3  # not the size Windows wrote into the $I file
+    assert trash.purge(copy) is True
+    assert not Path(copy.trashed_path).exists()
+
+
+def check(path="D:\\Anime\\ep.mkv", size=2 * 1024 * 1024, *,
+          drive_type=3, has_bin=True, settings=(None, None)):
+    def answer(value):
+        def probe(root):
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return probe
+
+    return trash_module._check_recyclable(
+        path, size, "D:\\", drive_type=answer(drive_type),
+        has_bin=answer(has_bin), bin_settings=answer(settings))
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"settings": (0, 2)},  # exactly the capacity
+    {"path": "D:\\" + "a" * 256},  # 259 characters
+])
+def test_windows_preflight_allows(kwargs):
+    assert check(**kwargs) is None
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"path": "D:\\" + "a" * 257},  # 260 characters
+    {"path": "D:\\" + "\U0001F600" * 129},  # 261 UTF-16 units
+    {"drive_type": 2},
+    {"drive_type": 4},
+    {"has_bin": False},
+    {"settings": (1, None)},
+    {"settings": (0, 1)},
+    {"drive_type": OSError("x")},
+    {"has_bin": OSError("x")},
+    {"settings": OSError("x")},
+])
+def test_windows_preflight_refuses(kwargs):
+    message = check(**kwargs)
+    assert message and "\\" not in message
+
+
+def test_windows_bin_folders_skip_unreadable_and_files(tmp_path, monkeypatch):
+    for name in ("S-1-5-mine", "S-1-5-theirs"):
+        (tmp_path / name).mkdir()
+    make(tmp_path / "desktop.ini")
+    real = os.scandir
+
+    def scandir(path):
+        if str(path).endswith("theirs"):
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr("anime_tracker.trash.os.scandir", scandir)
+    assert trash_module._readable_subfolders(tmp_path) == [tmp_path / "S-1-5-mine"]
+    assert trash_module._readable_subfolders(tmp_path / "absent") == []
+
+
+def test_windows_structures_and_path_buffer():
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        pytest.skip("layout checked for 64-bit only")
+    op = trash_module._SHFILEOPSTRUCTW
+    assert ctypes.sizeof(op) == 56
+    assert (op.pFrom.offset, op.fFlags.offset) == (16, 32)
+    assert (op.fAnyOperationsAborted.offset, op.hNameMappings.offset) == (36, 40)
+    assert ctypes.sizeof(trash_module._SHQUERYRBINFO) == 24
+    buffer = trash_module._double_null("D:\\ep")
+    assert buffer[:] == "D:\\ep\0\0"
+    assert trash_module._RECYCLE_FLAGS == 0x4454
+
+
+@pytest.mark.parametrize("platform, kind", [("win32", WindowsTrash), ("linux", LinuxTrash)])
+def test_default_trash_follows_the_platform(monkeypatch, platform, kind):
+    monkeypatch.setattr("anime_tracker.trash.sys.platform", platform)
+    assert type(default_trash()) is kind
