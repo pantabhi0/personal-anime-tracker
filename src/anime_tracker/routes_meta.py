@@ -12,7 +12,7 @@ import time
 
 from flask import Blueprint, jsonify, request
 
-from anime_tracker import metadata, tracking
+from anime_tracker import metadata, titles, tracking
 from anime_tracker.app import (
     TrackerServices,
     error_response,
@@ -86,6 +86,13 @@ def register(app, services: TrackerServices) -> None:
         if len(q) < 2:
             return jsonify({"results": []})
         results = services.client.search(q)
+        if not results and not services.client.last_error:
+            # The dialog is prefilled with the folder name, which may have
+            # lost an apostrophe.
+            for variant in titles.apostrophe_variants(q):
+                results = services.client.search(variant)
+                if results or services.client.last_error:
+                    break
         return jsonify({"results": [_search_view(r) for r in results]})
 
     @bp.post("/api/pin")

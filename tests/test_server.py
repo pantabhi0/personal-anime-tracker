@@ -465,6 +465,7 @@ def test_anilist_id_from_url_helper():
     assert metadata.anilist_id_from_url(None) is None
     assert metadata.anilist_id_from_url(0) is None
     assert metadata.anilist_id_from_url(True) is None
+    assert metadata.anilist_id_from_url("²") is None
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +482,44 @@ def test_search_shape(client):
         "anilist_id", "title_romaji", "title_english", "title_native",
         "year", "score", "cover_url",
     }
+
+
+def fake_search(fake, answers, *, failing=()):
+    """Make *fake* know only the searches in *answers*."""
+    def search(query):
+        fake.search_calls.append(query)
+        fake.last_error = "rate limited" if query in failing else ""
+        return list(answers.get(query, []))
+    fake.search = search
+
+
+def search_ids(http, q):
+    body = http.get("/api/search", query_string={"q": q}).get_json()
+    return [r["anilist_id"] for r in body["results"]]
+
+
+def test_search_restores_lost_apostrophe(client):
+    http, fake = client
+    fake_search(fake, {"Hell's Paradise": [meta(7, romaji="Jigokuraku")]})
+    assert search_ids(http, "Hells Paradise") == [7]
+    assert fake.search_calls == ["Hells Paradise", "Hell's Paradise"]
+
+
+def test_search_with_results_sends_one_request(client):
+    http, fake = client
+    assert search_ids(http, "Hells Paradise") == [1, 2]
+    assert fake.search_calls == ["Hells Paradise"]
+
+
+@pytest.mark.parametrize("failing,calls", [
+    ("Cats Dogs", ["Cats Dogs"]),
+    ("Cat's Dogs", ["Cats Dogs", "Cat's Dogs"]),
+])
+def test_search_stops_on_failure(client, failing, calls):
+    http, fake = client
+    fake_search(fake, {}, failing={failing})
+    assert search_ids(http, "Cats Dogs") == []
+    assert fake.search_calls == calls
 
 
 def test_pin_unpin_roundtrip(library_client):

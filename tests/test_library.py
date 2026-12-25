@@ -503,3 +503,10 @@ def test_recycle_bin_inside_a_show_is_not_collected(lib_root, make_files):
     make_files(lib_root, "Show/ep 01.mkv", "Show/$recycle.bin/$RABC.mkv")
     entry = discover_entries(Root(path=str(lib_root), kind="completed"))[0]
     assert [i.label for i in entry.items] == ["ep 01.mkv"]
+
+
+def test_superscript_digit_in_names_does_not_crash(lib_root, make_files):
+    # "²".isdigit() is True but int("²") raises.
+    make_files(lib_root, "Show²/Show 2².mkv", "Show²/Show 10.mkv", "Show²/²/Show 1.mkv", "²/ep01.mkv")
+    entries = discover_entries(Root(path=str(lib_root), kind="completed"))
+    assert sorted(e.name for e in entries) == ["Show²", "²"]

@@ -98,7 +98,7 @@ def _natural_key(text: str):
     """Key splitting *text* into text/number chunks so ``a2`` < ``a10``."""
     parts = []
     for chunk in re.split(r"(\d+)", text.casefold()):
-        if chunk.isdigit():
+        if chunk.isdecimal():
             parts.append((1, int(chunk), ""))
         else:
             parts.append((0, 0, chunk))
