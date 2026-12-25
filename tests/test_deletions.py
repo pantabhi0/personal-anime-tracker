@@ -292,7 +292,11 @@ def test_damaged_file_reads_empty_and_is_kept_aside(tmp_path, item):
     assert (tmp_path / "deletions.json.bad").read_text() == "{oops"
 
 
-@pytest.mark.parametrize("content", [b'{"not": "a list"}', b"\xff\xfe"])
+@pytest.mark.parametrize(
+    "content",
+    [b'{"not": "a list"}', b"\xff\xfe", b"[" * 100_000],
+    ids=["not-a-list", "not-utf8", "too-deep"],
+)
 def test_other_damage_is_also_kept_aside(tmp_path, item, content):
     path = tmp_path / "deletions.json"
     path.write_bytes(content)

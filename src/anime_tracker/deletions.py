@@ -185,7 +185,7 @@ class DeletionStore:
         with self._lock:
             try:
                 rows = self._read()
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 return []
         return [record for record in map(_parse, rows) if record is not None]
 
@@ -242,7 +242,7 @@ class DeletionStore:
         """
         try:
             return self._read()
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: too deep
             backup = self._path.with_name(self._path.name + ".bad")
             number = 2
             while os.path.lexists(backup):

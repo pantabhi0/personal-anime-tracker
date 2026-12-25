@@ -630,6 +630,19 @@ def test_move_warns_once_about_both_failures(library, other_root, monkeypatch):
     assert resp.get_json()["warning"] == BOTH_WARNING
 
 
+def test_library_loads_with_a_deeply_nested_record_file(library):
+    http, key = library(*episodes(1, 2))
+    path = services_of(http).data_dir / "deletions.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"[" * 100_000)
+
+    assert [e["key"] for e in entries_of(http)] == [key]
+    delete_labels(http, key, "Show - 01.mkv")
+
+    assert path.with_name("deletions.json.bad").read_bytes() == b"[" * 100_000
+    assert len(services_of(http).deletions.records()) == 1
+
+
 def test_delete_and_move_hold_the_delete_lock(library, other_root, monkeypatch):
     http, key = library(*episodes(1, 2))
     services = services_of(http)
