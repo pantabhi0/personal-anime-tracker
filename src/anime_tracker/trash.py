@@ -387,6 +387,60 @@ def _readable_subfolders(folder: Path) -> list[Path]:
     return found
 
 
+def _too_long(path: str) -> bool:
+    # Windows counts UTF-16 units, not characters.
+    return len(path.encode("utf-16-le", "surrogatepass")) // 2 >= _MAX_PATH
+
+
+def _ends_badly(name: str) -> bool:
+    """Whether Windows would drop the end of *name* and hit a sibling."""
+    return name.endswith((".", " ")) and name not in (".", "..")
+
+
+def _path_refusal(given: Path, source: Path) -> str | None:
+    """Why the shell must not be handed *source*, or None.
+
+    *given* is checked too: resolving on Windows can drop the very dot
+    or space being looked for. A folder is checked all the way down,
+    without following symlinks.
+    """
+    name = given.name
+    dotted = (
+        f"“{name}” cannot go to the Recycle Bin: a name in its path ends "
+        "in a dot or a space. It was left in place."
+    )
+    # parts[0] of an absolute path is the drive root, not a name.
+    for path in (given, source):
+        if any(map(_ends_badly, path.parts[bool(path.anchor) :])):
+            return dotted
+    if not stat.S_ISDIR(os.lstat(source).st_mode):
+        return None  # the preflight checks the length of the item itself
+
+    folders = [str(source)]
+    try:
+        while folders:
+            with os.scandir(folders.pop()) as children:
+                for child in children:
+                    if _ends_badly(child.name):
+                        return (
+                            f"“{name}” cannot go to the Recycle Bin: something "
+                            "inside it has a name that ends in a dot or a "
+                            "space. It was left in place."
+                        )
+                    if _too_long(child.path):
+                        return (
+                            f"A path inside “{name}” is too long for the "
+                            "Recycle Bin. It was left in place."
+                        )
+                    if child.is_dir(follow_symlinks=False):
+                        folders.append(child.path)
+    except OSError:
+        return (
+            f"Could not read everything inside “{name}”. It was left in place."
+        )
+    return None
+
+
 def _check_recyclable(
     path: str,
     size: int,
@@ -403,8 +457,7 @@ def _check_recyclable(
     that raises ``OSError`` refuses: safety could not be confirmed.
     """
     name = PureWindowsPath(path).name
-    # Windows counts UTF-16 units, not characters.
-    if len(path.encode("utf-16-le", "surrogatepass")) // 2 >= _MAX_PATH:
+    if _too_long(path):
         return (
             f"The path of “{name}” is too long for the Recycle Bin. "
             "It was left in place."
@@ -536,8 +589,10 @@ class WindowsTrash:
         try:
             # The shell deletes relative paths for good: pass a full one.
             source = path.parent.resolve() / path.name
-            size = path_size(source)
-            refusal = self._preflight(source, size)
+            refusal = _path_refusal(path, source)
+            if refusal is None:
+                size = path_size(source)
+                refusal = self._preflight(source, size)
         except OSError as exc:
             raise TrashError(failed) from exc
         if refusal is not None:

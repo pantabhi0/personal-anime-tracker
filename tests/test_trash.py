@@ -455,3 +455,75 @@ def test_windows_structures_and_path_buffer():
 def test_default_trash_follows_the_platform(monkeypatch, platform, kind):
     monkeypatch.setattr("anime_tracker.trash.sys.platform", platform)
     assert type(default_trash()) is kind
+
+
+def refusal(tmp_path, item: Path) -> str:
+    """Move *item* with a permissive preflight; it must be refused."""
+    calls = []
+    trash = windows(tmp_path / "bin", calls.append)
+    with pytest.raises(TrashError) as err:
+        trash.move(item)
+    assert calls == []
+    assert os.path.lexists(item)
+    assert str(tmp_path) not in str(err.value)
+    return str(err.value)
+
+
+@pytest.mark.parametrize("item", [
+    "Gintama./ep.mkv",  # parent folder
+    "Show /ep.mkv",
+    "Gintama./Season 1/ep.mkv",  # folder further up
+    "lib/Gintama.",  # the item itself
+    "lib/Show ",
+])
+def test_windows_refuses_trailing_dot_or_space(tmp_path, item):
+    target = make(tmp_path / item)
+    assert "ends in a dot or a space" in refusal(tmp_path, target)
+
+
+@pytest.mark.parametrize("child", ["Gintama./ep.mkv", "Show /ep.mkv", "a/ep.", "a/ep "])
+def test_windows_refuses_folder_holding_such_a_name(tmp_path, child):
+    make(tmp_path / "lib" / "Show" / child)
+    message = refusal(tmp_path, tmp_path / "lib" / "Show")
+    assert "inside" in message and "ends in a dot or a space" in message
+
+
+def test_windows_accepts_dots_within_a_name(tmp_path):
+    src = make(tmp_path / "lib.v2" / "Show.S01 E01" / "Show.S01E01.mkv")
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle)
+    assert trash.status(trash.move(src)) == "present"
+
+
+def disc_with_child_of_length(tmp_path, length: int) -> Path:
+    disc = tmp_path / "Disc"
+    name = "a" * (length - len(str(disc / "BDMV")) - 1)
+    child = make(disc / "BDMV" / name)
+    assert len(str(child)) == length and len(str(disc)) < 200
+    return disc
+
+
+@pytest.mark.parametrize("length", [260, 261])
+def test_windows_refuses_folder_with_a_long_path_inside(tmp_path, length):
+    disc = disc_with_child_of_length(tmp_path, length)
+    assert "too long" in refusal(tmp_path, disc)
+
+
+def test_windows_accepts_folder_whose_longest_path_is_259(tmp_path):
+    disc = disc_with_child_of_length(tmp_path, 259)
+    folder, recycle = fake_bin(tmp_path)
+    trash = windows(folder, recycle)
+    assert trash.status(trash.move(disc)) == "present"
+
+
+def test_windows_refuses_folder_that_cannot_be_read_completely(tmp_path, monkeypatch):
+    make(tmp_path / "Disc" / "BDMV" / "index.bdmv")
+    real = os.scandir
+
+    def scandir(path):
+        if str(path).endswith("BDMV"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr("anime_tracker.trash.os.scandir", scandir)
+    assert "Could not read everything" in refusal(tmp_path, tmp_path / "Disc")
