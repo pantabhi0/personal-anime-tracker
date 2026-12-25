@@ -990,7 +990,8 @@
       this.disabled = true;
       $("#empty-cancel", body).disabled = true;
       setBusy(true);
-      $("#empty-btn").disabled = true; // still reachable by Tab
+      var settingsBtn = $("#empty-btn"); // gone while Settings re-renders
+      if (settingsBtn) settingsBtn.disabled = true; // still reachable by Tab
       api("/api/trash/empty", { method: "POST", body: { confirm: true } })
         .then(function (r) { finish(r, null); }, function (err) { finish(null, err); });
     };

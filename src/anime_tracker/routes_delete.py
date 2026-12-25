@@ -106,7 +106,7 @@ def _delete(services: TrackerServices, entry, wanted) -> tuple[list, list]:
                 try:
                     # Saved at once, so a later failure cannot lose it.
                     services.deletions.add(record)
-                except OSError:
+                except (OSError, RecursionError):  # RecursionError: too deep
                     error = _LOST_UNSAVED if lost else _UNSAVED
                     # Unrecorded deletions would renumber the files left.
                     stopped = _AFTER_LOST if lost else _STOPPED

@@ -239,12 +239,22 @@ def test_partial_failure_reports_both(library, root, monkeypatch):
     assert entry_of(http, key)["known"] == 2
 
 
-def test_unsaved_record_stops_the_batch(library, root, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "problem",
+    [
+        OSError(28, "No space left on device", "/secret/path"),
+        RecursionError("maximum recursion depth exceeded"),  # a deeply nested file
+    ],
+    ids=["disk", "nested"],
+)
+def test_unsaved_record_stops_the_batch(
+    library, root, tmp_path, monkeypatch, problem
+):
     http, key = library(*episodes(1, 2, 3))
     store = services_of(http).deletions
 
     def add(record):
-        raise OSError(28, "No space left on device", "/secret/path")
+        raise problem
 
     monkeypatch.setattr(store, "add", add)
     labels = [f"Show - {n:02d}.mkv" for n in (1, 2, 3)]
