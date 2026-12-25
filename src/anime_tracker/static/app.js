@@ -896,41 +896,73 @@
   function files(n) { return n + " file" + (n === 1 ? "" : "s"); }
 
   var trashSeq = 0; // only the newest /api/trash reply may fill the line
-  var emptySeq = 0; // tells a late reply whether its dialog is still the open one
-  var emptying = false;
+
+  // While the trash is being emptied its dialog stays open, so that the
+  // result is seen there.
+  function isBusy(overlay) { return overlay.dataset.busy === "1"; }
+
+  function showTrashLine(t) {
+    $("#trash-line").textContent = "Deleted episodes in trash: " + files(t.count) + ", " + fmtSize(t.size);
+    var btn = $("#empty-btn");
+    btn.disabled = isBusy($("#empty-dialog")) || t.count === 0;
+    btn.onclick = openEmptyDialog;
+  }
 
   // Fills the Settings line. Separate from /api/settings, which must not
   // wait for it: the server checks every trashed file.
   function loadTrashLine() {
     var seq = ++trashSeq;
     var line = $("#trash-line");
-    var btn = $("#empty-btn");
     if (!line) return;
-    btn.disabled = true;
+    $("#empty-btn").disabled = true;
     function isStale() { return seq !== trashSeq || $("#settings-dialog").hidden; }
     api("/api/trash").then(function (t) {
       if (isStale()) return;
-      line.textContent = "Deleted episodes in trash: " + files(t.count) + ", " + fmtSize(t.size);
-      btn.disabled = emptying || t.count === 0;
-      btn.onclick = function () { openEmptyDialog(t.count, t.size); };
+      showTrashLine(t);
     }, function () {
       if (isStale()) return;
       line.textContent = "Deleted episodes in trash: could not be loaded.";
     });
   }
 
-  function openEmptyDialog(count, size) {
-    var seq = ++emptySeq;
+  // Counts again first: the Settings line may be out of date, and a
+  // permanent delete must not remove more than was shown.
+  function openEmptyDialog() {
+    var btn = $("#empty-btn");
+    btn.disabled = true;
+    // Closing Settings, or reopening it (a new button), drops the reply, and
+    // so does an emptying already under way.
+    function isStale() {
+      return !btn.isConnected || $("#settings-dialog").hidden || isBusy($("#empty-dialog"));
+    }
+    api("/api/trash").then(function (t) {
+      if (isStale()) return;
+      showTrashLine(t);
+      if (t.count > 0) confirmEmpty(t.count, t.size);
+    }, function () {
+      if (isStale()) return;
+      btn.disabled = false;
+      toast("Could not check the trash, so nothing was deleted.", true);
+    });
+  }
+
+  function confirmEmpty(count, size) {
     var overlay = $("#empty-dialog");
     var body = $("#empty-body");
+    var closeBtn = $(".close-btn", overlay);
     body.innerHTML =
       "<p>Permanently delete " + esc(files(count)) + " (" + esc(fmtSize(size)) + ")? " +
       "This cannot be undone. Other files in your trash are not touched.</p>" +
       '<div class="dialog-actions"><button type="button" id="empty-cancel">Cancel</button>' +
       '<button type="button" id="empty-confirm" class="danger-btn">Delete permanently</button></div>';
 
+    function setBusy(busy) {
+      overlay.dataset.busy = busy ? "1" : "";
+      closeBtn.disabled = busy;
+    }
+
     function finish(result, error) {
-      emptying = false;
+      setBusy(false);
       loadTrashLine();
       var left = (result && result.left) || [];
       var summary = result
@@ -938,11 +970,6 @@
         : error.message || "Something went wrong.";
       var leftNote = "The app could not remove these. If they are still in your trash, " +
         "empty them from your file manager:";
-      if (seq !== emptySeq || overlay.hidden) {
-        toast(summary + (left.length ? " " + leftNote + " " + left.join(", ") : ""),
-          !result || left.length > 0);
-        return;
-      }
       body.innerHTML =
         (result ? "<p>" + esc(summary) + "</p>"
           : '<div class="inline-error" role="alert">' + esc(summary) + "</div>") +
@@ -959,10 +986,11 @@
 
     $("#empty-cancel", body).onclick = function () { closeOverlay("#empty-dialog"); };
     $("#empty-confirm", body).onclick = function () {
+      this.textContent = "Deleting…";
       this.disabled = true;
-      emptying = true;
-      var settingsBtn = $("#empty-btn");
-      if (settingsBtn) settingsBtn.disabled = true;
+      $("#empty-cancel", body).disabled = true;
+      setBusy(true);
+      $("#empty-btn").disabled = true; // still reachable by Tab
       api("/api/trash/empty", { method: "POST", body: { confirm: true } })
         .then(function (r) { finish(r, null); }, function (err) { finish(null, err); });
     };
@@ -1050,12 +1078,16 @@
   function closeTopDialog() {
     var ids = ["#empty-dialog", "#delete-dialog", "#finish-add-dialog", "#pin-dialog", "#move-dialog", "#settings-dialog"];
     for (var i = 0; i < ids.length; i++) {
-      if (!$(ids[i]).hidden) { closeOverlay(ids[i]); return true; }
+      var ov = $(ids[i]);
+      if (!ov.hidden) {
+        if (!isBusy(ov)) closeOverlay(ids[i]);
+        return true;
+      }
     }
     return false;
   }
   document.querySelectorAll(".overlay").forEach(function (ov) {
-    ov.addEventListener("click", function (ev) { if (ev.target === ov) ov.hidden = true; });
+    ov.addEventListener("click", function (ev) { if (ev.target === ov && !isBusy(ov)) ov.hidden = true; });
     ov.querySelectorAll("[data-close]").forEach(function (btn) {
       btn.addEventListener("click", function () { ov.hidden = true; });
     });
