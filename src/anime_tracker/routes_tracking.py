@@ -52,7 +52,7 @@ def register(app, services: TrackerServices) -> None:
             status=view["status"],
             total=view["total"],
             watched=entry.watched,
-            item_count=entry.available,
+            item_count=entry.known,
         ) and not view["finished"]:
             tracking.mark_finished(
                 services.finished_path,

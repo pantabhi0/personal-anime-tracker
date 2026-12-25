@@ -167,6 +167,11 @@ def register(app, services: TrackerServices) -> None:
     @bp.post("/api/move")
     def move():
         body = json_body()
+        # Held so a delete cannot interleave with the move.
+        with services.delete_lock:
+            return _move(body)
+
+    def _move(body: dict):
         entry, err = require_entry(services, body.get("key"))
         if err is not None:
             return err
@@ -204,6 +209,11 @@ def register(app, services: TrackerServices) -> None:
             old_key=old_key,
             new_key=new_key,
         )
+        try:
+            services.deletions.migrate_entry(old_key, new_key)
+        except OSError:
+            # The folder has moved, so the request succeeded regardless.
+            app.logger.warning("Could not update the deletion records after a move.")
         services.invalidate()
         return jsonify({"ok": True, "key": new_key})
 

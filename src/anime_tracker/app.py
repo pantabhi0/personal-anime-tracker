@@ -26,6 +26,8 @@ from flask import Flask, current_app, jsonify, request, send_from_directory
 
 from anime_tracker import metadata, paths, settings as settings_mod, tracking
 from anime_tracker import library as library_mod
+from anime_tracker import trash as trash_mod
+from anime_tracker.deletions import DeletionStore, active_items
 
 LIBRARY_CACHE_TTL = 2.0
 NAME_MODES = ("folder", "english", "romaji")
@@ -102,8 +104,13 @@ class TrackerServices:
     covers_dir: Path
     meta_store: metadata.MetaStore
     client: metadata.AniListClient
+    trash: trash_mod.LinuxTrash | trash_mod.WindowsTrash
+    deletions: DeletionStore
     launcher: Callable = _default_launcher
     settings_error: str | None = None
+
+    # Held while entry files are deleted or moved, so the two never mix.
+    delete_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     # Library cache (2s TTL, invalidated on any mutation).
     _cache_entries: list = field(default_factory=list, repr=False)
@@ -143,12 +150,22 @@ class TrackerServices:
         with self._cache_lock:
             if self._cache_at and (now - self._cache_at) < LIBRARY_CACHE_TTL:
                 return list(self._cache_entries)
+            records: dict[str, list] = {}
+            for record in self.deletions.records():
+                records.setdefault(record.entry_key, []).append(record)
+            # A folder emptied by deletions must keep its card.
+            keep = frozenset(Path(key) for key in records)
             entries: list = []
             for root in self.settings.roots:
                 try:
-                    entries.extend(library_mod.discover_entries(root))
+                    found = library_mod.discover_entries(root, keep=keep)
                 except OSError:
                     continue
+                for entry in found:
+                    entry.deleted = active_items(
+                        records.get(tracking.entry_key(entry), []), entry.items
+                    )
+                entries.extend(found)
             self._cache_entries = entries
             self._cache_at = now
             return list(entries)
@@ -225,7 +242,11 @@ def entry_view(services: TrackerServices, entry) -> dict:
         cover = f"/covers/{meta_entry.anilist_id}"
     watched = entry.watched
     available = entry.available
-    episodes = [item.episode for item in entry.items if item.episode is not None]
+    episodes = [
+        item.episode
+        for item in (*entry.items, *entry.deleted)
+        if item.episode is not None
+    ]
     latest_downloaded = max(episodes) if episodes else None
     return {
         "key": key,
@@ -246,8 +267,9 @@ def entry_view(services: TrackerServices, entry) -> dict:
         "genres": list(meta_entry.genres) if meta_entry else [],
         "watched": watched,
         "available": available,
+        "known": entry.known,
         "latest_downloaded": latest_downloaded,
-        "next_on_disk": watched + 1 if watched < available else None,
+        "next_on_disk": min((n for n in entry.numbers if n > watched), default=None),
         "cover": cover,
         "favorite": key in favorites,
         "finished": is_finished,
@@ -317,6 +339,7 @@ def create_app(
     data_dir: Path | None = None,
     client: metadata.AniListClient | None = None,
     launcher=None,
+    trash=None,
 ) -> Flask:
     config_dir = Path(config_path).parent if config_path is not None else paths.config_dir()
     resolved_config_path = (
@@ -343,6 +366,8 @@ def create_app(
         meta_store=metadata.MetaStore(resolved_data_dir / "meta.json", covers_dir),
         client=client if client is not None else metadata.AniListClient(),
         launcher=launcher if launcher is not None else _default_launcher,
+        trash=trash if trash is not None else trash_mod.default_trash(),
+        deletions=DeletionStore(resolved_data_dir / "deletions.json"),
         settings_error=settings_error,
     )
 
@@ -392,6 +417,7 @@ def create_app(
 
     from anime_tracker import (
         routes_actions,
+        routes_delete,
         routes_library,
         routes_meta,
         routes_settings,
@@ -403,6 +429,7 @@ def create_app(
         routes_tracking,
         routes_meta,
         routes_actions,
+        routes_delete,
         routes_settings,
     ):
         module.register(app, services)

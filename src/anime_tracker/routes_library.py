@@ -55,6 +55,7 @@ def register(app, services: TrackerServices) -> None:
         if err is not None:
             return err
         view = entry_view(services, entry)
+        numbers = entry.numbers
         view["items"] = [
             {
                 "index": i,
@@ -63,6 +64,9 @@ def register(app, services: TrackerServices) -> None:
                 "group": item.group,
                 "size": item.size,
                 "episode": item.episode,
+                "number": numbers[i],
+                # The show folder itself (a disc) is never deleted here.
+                "deletable": item.path != entry.path,
             }
             for i, item in enumerate(entry.items)
         ]

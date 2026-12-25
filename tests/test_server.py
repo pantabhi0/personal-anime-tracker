@@ -12,6 +12,7 @@ from anime_tracker import app as app_module
 from anime_tracker import metadata, tracking
 from anime_tracker.library import Entry, PlayableItem
 from anime_tracker.settings import Root, Settings
+from anime_tracker.trash import LinuxTrash
 
 EP1 = "Show A - 01.mkv"
 EP2 = "Show A - 02.mkv"
@@ -68,15 +69,22 @@ def meta(anilist_id=1, *, status="FINISHED", total=2, romaji="Show A"):
     )
 
 
+def _trash(tmp_path):
+    """A trash under *tmp_path*: no test app may reach the real one."""
+    return LinuxTrash(home_trash=tmp_path / "Trash", uid=1000)
+
+
 @pytest.fixture()
 def launcher():
     return RecordingLauncher()
 
 
 @pytest.fixture()
-def client(app_dirs, launcher):
+def client(app_dirs, launcher, tmp_path):
     fake = FakeClient(by_id={1: meta()}, search_results=[meta(), meta(2, romaji="Show A 2")])
-    app = app_module.create_app(client=fake, launcher=launcher)
+    app = app_module.create_app(
+        client=fake, launcher=launcher, trash=_trash(tmp_path)
+    )
     app.config["TESTING"] = True
     return app.test_client(), fake
 
@@ -755,10 +763,12 @@ def test_cover_url_in_entry_view(client, library_client, app_dirs):
 # ---------------------------------------------------------------------------
 
 
-def test_corrupt_settings_falls_back_to_defaults(app_dirs):
+def test_corrupt_settings_falls_back_to_defaults(app_dirs, tmp_path):
     app_dirs["config"].mkdir(parents=True, exist_ok=True)
     (app_dirs["config"] / "settings.json").write_text("{not json", encoding="utf-8")
-    app = app_module.create_app(client=FakeClient(), launcher=RecordingLauncher())
+    app = app_module.create_app(
+        client=FakeClient(), launcher=RecordingLauncher(), trash=_trash(tmp_path)
+    )
     app.config["TESTING"] = True
     http = app.test_client()
     assert http.get("/api/health").status_code == 200
@@ -773,7 +783,7 @@ def test_config_path_injection(tmp_path):
     from anime_tracker.settings import save_settings
     save_settings(cfg, Settings(roots=[Root(path=str(tmp_path), kind="ongoing")], open_browser=False))
     app = app_module.create_app(config_path=cfg, data_dir=data, client=FakeClient(),
-                                launcher=RecordingLauncher())
+                                launcher=RecordingLauncher(), trash=_trash(tmp_path))
     app.config["TESTING"] = True
     http = app.test_client()
     body = http.get("/api/settings").get_json()
