@@ -756,3 +756,41 @@ def test_damaged_store_is_set_aside_not_overwritten(tmp_path):
     store.put("k", {"pinned_id": 1})
     assert store.get("k") == {"pinned_id": 1}
     assert (tmp_path / "meta.json.damaged").read_text(encoding="utf-8") == "{bad"
+
+
+def test_relations_keep_only_anime_prequels_and_sequels():
+    def edge(kind, mid, node_type="ANIME"):
+        return {"relationType": kind, "node": {
+            "id": mid, "type": node_type, "format": "TV",
+            "title": {"romaji": f"R{mid}", "english": None}}}
+
+    media = media_dict()
+    media["duration"] = 24
+    media["relations"] = {"edges": [
+        edge("SEQUEL", 3), edge("SPIN_OFF", 4), edge("SEQUEL", 5, "MANGA"),
+        edge("PREQUEL", 2), {"relationType": "SEQUEL", "node": None}, None,
+    ]}
+    entry = metadata._entry_from_media(media)
+    assert entry.duration == 24
+    assert [(r["type"], r["anilist_id"]) for r in entry.relations] == [("PREQUEL", 2), ("SEQUEL", 3)]
+    assert metadata.AniListEntry.from_dict(entry.to_dict()) == entry
+    for junk in ("x", {"edges": "x"}, None):
+        assert metadata._entry_from_media({"id": 1, "relations": junk}).relations == []
+    assert metadata.AniListEntry.from_dict({"anilist_id": 1, "relations": ["x", {}]}).relations == []
+
+
+def test_records_saved_without_relations_are_stale(tmp_path):
+    store = _store(tmp_path)
+    entry = _entry_obj(2, "B")
+    entry.genres, entry.cover_url = ["Action"], "https://x/2.jpg"
+    (tmp_path / "covers").mkdir()
+    (tmp_path / "covers" / "2.jpg").write_bytes(b"x")
+    _record(store, "k", entry, 1000.0)
+    record = store.get("k")
+    assert store.is_fresh(record, 1001.0) is True
+    del record["meta"]["relations"]
+    assert store.is_fresh(record, 1001.0) is False
+
+
+def test_default_interval_respects_anilist_limit():
+    assert metadata.AniListClient().min_interval >= 60 / 30

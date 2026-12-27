@@ -161,6 +161,18 @@ folder outside the show, delete it from your file manager instead.
 - **Drives without a trash:** if a file cannot go to the trash (on Windows,
   for example, on a network or removable drive), it is not deleted.
 
+## Sequels and time left
+
+- A show's page lists its **prequels and sequels**. Those in your library open
+  with a click; the rest say "not in your library". A folder is matched to one
+  AniList entry, so if one folder holds several seasons, the later ones are
+  listed as not in your library.
+- Cards and pages show **about how long the unwatched episodes take**, when
+  AniList knows the episode count and length.
+
+Shows added before this version get both the next time their details refresh,
+which happens by itself when you open the app.
+
 ## Metadata (AniList)
 
 AniList is the only metadata provider in v1. Matching is automatic where

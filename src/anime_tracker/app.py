@@ -267,6 +267,42 @@ def read_view_state(services: TrackerServices) -> ViewState:
     return ViewState(records, finished, favorites, flags, warnings)
 
 
+def _minutes_left(meta_entry, watched: int) -> int | None:
+    """Minutes needed for the unwatched episodes, or None when not known."""
+    if meta_entry is None or not meta_entry.duration or not meta_entry.total_episodes:
+        return None
+    return max(0, meta_entry.total_episodes - watched) * meta_entry.duration
+
+
+def related_view(services: TrackerServices, entry) -> list[dict]:
+    """Prequels and sequels of *entry*; ``key`` is None for those not in the library."""
+    view_state = read_view_state(services)
+
+    def meta_of(key):
+        record = view_state.records.get(key)
+        return metadata.AniListEntry.from_dict(record.get("meta")) if isinstance(record, dict) else None
+
+    meta_entry = meta_of(tracking.entry_key(entry))
+    if meta_entry is None or not meta_entry.relations:
+        return []
+    owned = {}
+    for key, other in services.entries_by_key().items():
+        other_meta = meta_of(key)
+        if other_meta is not None:
+            owned.setdefault(
+                other_meta.anilist_id, (key, _display_title(services, other, other_meta))
+            )
+    out = []
+    for rel in meta_entry.relations:
+        titles = [rel.get("title_romaji"), rel.get("title_english")]
+        if services.settings.name_mode == "english":
+            titles.reverse()
+        title = titles[0] or titles[1] or f"AniList {rel['anilist_id']}"
+        key, title = owned.get(rel["anilist_id"], (None, title))
+        out.append({"type": rel["type"], "format": rel.get("format"), "title": title, "key": key})
+    return out
+
+
 def _display_title(services: TrackerServices, entry, meta_entry) -> str:
     mode = services.settings.name_mode
     if meta_entry is not None:
@@ -322,6 +358,7 @@ def entry_view(services: TrackerServices, entry, view_state: ViewState | None = 
         "next_airing_at": meta_entry.next_airing_at if meta_entry else None,
         "next_episode": meta_entry.next_episode if meta_entry else None,
         "total": total,
+        "minutes_left": _minutes_left(meta_entry, watched),
         "genres": list(meta_entry.genres) if meta_entry else [],
         "watched": watched,
         "available": available,

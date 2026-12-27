@@ -13,6 +13,7 @@ from anime_tracker.app import (
     error_response,
     finished_view,
     read_view_state,
+    related_view,
     require_entry,
 )
 from anime_tracker.routes_delete import delete_refusal
@@ -73,6 +74,7 @@ def register(app, services: TrackerServices) -> None:
             }
             for i, item in enumerate(entry.items)
         ]
+        view["related"] = related_view(services, entry)
         view["history"] = _history_view(
             tracking.read_history(services.history_path, key=view["key"], limit=10)
         )

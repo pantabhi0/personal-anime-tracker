@@ -1424,3 +1424,31 @@ def test_resume_setting_round_trips(library_client):
     assert http.get("/api/settings").get_json()["resume_playback"] is True
     assert http.put("/api/settings", json={"resume_playback": False}).get_json()["resume_playback"] is False
     assert http.put("/api/settings", json={"resume_playback": "no"}).status_code == 400
+
+
+def test_show_lists_related_and_time_left(library_client, completed_root, make_files):
+    http, _fake, key = library_client
+    make_files(completed_root, "Show B/Show B - 01.mkv")
+    services = _services(http)
+    services.invalidate()
+    keys = {e["name"]: e["key"] for e in http.get("/api/library").get_json()["entries"]}
+    first = meta(1, total=12)
+    first.duration = 24
+    first.relations = [
+        {"type": "SEQUEL", "anilist_id": 2, "title_romaji": "B2", "title_english": "B2 EN", "format": "TV"},
+        {"type": "SEQUEL", "anilist_id": 3, "title_romaji": "C", "title_english": "C EN", "format": "MOVIE"},
+    ]
+    services.meta_store.set_pin(key, 1, first)
+    services.meta_store.set_pin(keys["Show B"], 2, meta(2))
+
+    show = http.get("/api/show", query_string={"key": key}).get_json()
+    assert show["minutes_left"] == 12 * 24
+    assert show["related"] == [
+        {"type": "SEQUEL", "format": "TV", "title": "Show B", "key": keys["Show B"]},
+        {"type": "SEQUEL", "format": "MOVIE", "title": "C", "key": None},
+    ]
+    http.post("/api/watched", json={"key": key, "count": 11})
+    assert http.get("/api/show", query_string={"key": key}).get_json()["minutes_left"] == 24
+    # No episode length: unknown, not zero.
+    other = http.get("/api/show", query_string={"key": keys["Show B"]}).get_json()
+    assert other["minutes_left"] is None and other["related"] == []
