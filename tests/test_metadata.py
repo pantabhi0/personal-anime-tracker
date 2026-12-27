@@ -291,6 +291,16 @@ def test_pick_best_match_uses_synonyms_and_native():
     assert metadata.pick_best_match(entry, [cand]) is not None
 
 
+@pytest.mark.parametrize("folder", ["Your Name", "Kimi no Na wa"])
+def test_pick_best_match_prefers_real_title_over_equal_synonym(folder):
+    # An advert lists the film's titles as synonyms, and AniList returns it first.
+    advert = _entry_obj(1, "Suntory Mizu", synonyms=["Kimi no Na wa.", "Your Name."])
+    film = _entry_obj(2, "Kimi no Na wa.", "Your Name.")
+    assert metadata.pick_best_match(make_entry(folder), [advert, film]).anilist_id == 2
+    assert metadata.pick_best_match(make_entry(folder), [film, advert]).anilist_id == 2
+    assert metadata.pick_best_match(make_entry(folder), [advert]).anilist_id == 1
+
+
 def test_pick_best_match_rejects_longer_prefix_titles():
     # Regression: startswith must not accept a different, longer-titled work.
     bleach = _entry_obj(1, "Bleach: Thousand-Year Blood War")
