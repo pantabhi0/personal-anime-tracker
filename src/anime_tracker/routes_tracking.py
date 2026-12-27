@@ -93,6 +93,18 @@ def register(app, services: TrackerServices) -> None:
         )
         return jsonify({"favorite": favorite})
 
+    @bp.post("/api/flag")
+    def flag():
+        body = json_body()
+        entry, err = require_entry(services, body.get("key"))
+        if err is not None:
+            return err
+        name, value = body.get("name"), body.get("value")
+        if name not in tracking.FLAGS or not isinstance(value, bool):
+            return error_response("Unknown flag, or its value is not true or false.", 400)
+        tracking.set_flag(services.flags_path, tracking.entry_key(entry), name, value)
+        return jsonify({"ok": True})
+
     @bp.post("/api/finish")
     def finish():
         body = json_body()

@@ -23,7 +23,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable, Literal
 
 from anime_tracker.settings import Settings
@@ -32,6 +32,7 @@ PlatformGroup = Literal["windows", "linux"]
 Kind = Literal["player", "file_manager"]
 
 _FLATPAK_PREFIX = "flatpak:"
+_MPV_FLATPAK = "io.mpv.Mpv"
 
 PLAYER_PRESETS: dict[str, dict[str, tuple[str, list[str]]]] = {
     "windows": {
@@ -91,7 +92,7 @@ PLAYER_PRESETS: dict[str, dict[str, tuple[str, list[str]]]] = {
         ),
     },
     "linux": {
-        "mpv": ("mpv", ["mpv", f"{_FLATPAK_PREFIX}io.mpv.Mpv"]),
+        "mpv": ("mpv", ["mpv", f"{_FLATPAK_PREFIX}{_MPV_FLATPAK}"]),
         "vlc": ("VLC media player", ["vlc"]),
         "smplayer": ("SMPlayer", ["smplayer"]),
         "haruna": ("Haruna", ["haruna", f"{_FLATPAK_PREFIX}org.kde.haruna"]),
@@ -222,6 +223,12 @@ def _resolve_for_settings(
     return prefix
 
 
+def _is_mpv(prefix: list[str]) -> bool:
+    program = prefix[-1]
+    # PureWindowsPath splits on both kinds of slash.
+    return program == _MPV_FLATPAK or PureWindowsPath(program).stem.lower() == "mpv"
+
+
 def build_player_argv(
     settings: Settings,
     target: Path,
@@ -238,6 +245,8 @@ def build_player_argv(
     prefix = _resolve_for_settings(
         "player", settings.player_preset, settings.player_custom_path, platform=platform, which=which
     )
+    if settings.resume_playback and _is_mpv(prefix):
+        prefix = [*prefix, "--save-position-on-quit"]
     return [*prefix, str(target)]
 
 

@@ -41,6 +41,7 @@ class Settings:
     file_manager_preset: str = "auto"
     file_manager_custom_path: str | None = None
     open_browser: bool = True
+    resume_playback: bool = True  # mpv only
     name_mode: str = "folder"
 
 
@@ -64,6 +65,7 @@ def load_settings(path: Path) -> Settings:
         file_manager_preset=str(raw.get("file_manager_preset", "auto")),
         file_manager_custom_path=raw.get("file_manager_custom_path"),
         open_browser=bool(raw.get("open_browser", True)),
+        resume_playback=bool(raw.get("resume_playback", True)),
         name_mode=str(raw.get("name_mode", "folder")),
     )
 
@@ -77,6 +79,7 @@ def save_settings(path: Path, settings: Settings) -> None:
         "file_manager_preset": settings.file_manager_preset,
         "file_manager_custom_path": settings.file_manager_custom_path,
         "open_browser": settings.open_browser,
+        "resume_playback": settings.resume_playback,
         "name_mode": settings.name_mode,
     }
     state.atomic_write_json(Path(path), payload)

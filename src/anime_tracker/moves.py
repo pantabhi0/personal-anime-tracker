@@ -184,13 +184,17 @@ def move_entry_files(entry_path: Path, dest_root: Path) -> Path:
 
 
 def migrate_entry_state(
-    *, meta_path: Path, favorites_path: Path, old_key: str, new_key: str
+    *,
+    meta_path: Path,
+    favorites_path: Path,
+    flags_path: Path,
+    old_key: str,
+    new_key: str,
 ) -> None:
-    """Re-key cached metadata and favorites after a folder move.
+    """Re-key cached metadata, favorites and flags after a folder move.
 
     Thin wrapper over :func:`state.migrate_entry_key` (the single
-    implementation, keyed by ``state.META_KEY``/``state.FAVORITES_KEY``,
-    i.e. ``{"meta": meta_path, "favorites": favorites_path}``) so that
+    implementation, keyed by the ``state.*_KEY`` names) so that
     ``state`` never imports this module. Missing files are fine, and
     a missing ``old_key`` leaves each file untouched.
 
@@ -204,7 +208,11 @@ def migrate_entry_state(
     are historical records (spec §8.12) and are not parameters here.
     """
     state.migrate_entry_key(
-        {state.META_KEY: Path(meta_path), state.FAVORITES_KEY: Path(favorites_path)},
+        {
+            state.META_KEY: Path(meta_path),
+            state.FAVORITES_KEY: Path(favorites_path),
+            state.FLAGS_KEY: Path(flags_path),
+        },
         old_key,
         new_key,
     )

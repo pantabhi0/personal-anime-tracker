@@ -81,6 +81,22 @@ def test_preset_tables_shape_and_windows_candidates():
 
 # --- build_player_argv ---------------------------------------------------
 
+RESUME = "--save-position-on-quit"
+
+
+@pytest.mark.parametrize("custom,is_mpv", [
+    (r"C:\Tools\MPV\mpv.com", True),
+    ("/opt/my tools/mpv", True),
+    ("/opt/mpv/vlc", False),
+    (r"C:\Tools\notmpv.exe", False),
+])
+def test_resume_option_goes_to_mpv_only(tmp_path, custom, is_mpv):
+    target = tmp_path / "ep.mkv"
+    settings = Settings(player_preset="custom", player_custom_path=custom)
+    assert (RESUME in playback.build_player_argv(settings, target)) is is_mpv
+    settings.resume_playback = False
+    assert playback.build_player_argv(settings, target) == [custom, str(target)]
+
 
 def test_custom_player_path_with_spaces_stays_one_element(tmp_path):
     target = tmp_path / "Episode 01.mkv"
@@ -100,7 +116,7 @@ def test_custom_player_without_path_raises(tmp_path):
 def test_auto_player_resolves_first_found(tmp_path):
     target = tmp_path / "ep.mkv"
     argv = playback.build_player_argv(Settings(), target, platform="linux", which=which_for("mpv", "vlc"))
-    assert argv == ["/usr/bin/mpv", str(target)]
+    assert argv == ["/usr/bin/mpv", RESUME, str(target)]
 
 
 def test_named_preset_resolves_its_executable(tmp_path):
@@ -113,14 +129,14 @@ def test_named_preset_resolves_its_executable(tmp_path):
 def test_linux_mpv_flatpak_fallback(tmp_path):
     target = tmp_path / "ep.mkv"
     argv = playback.build_player_argv(Settings(player_preset="mpv"), target, platform="linux", which=which_for("flatpak"))
-    assert argv == ["/usr/bin/flatpak", "run", "io.mpv.Mpv", str(target)]
+    assert argv == ["/usr/bin/flatpak", "run", "io.mpv.Mpv", RESUME, str(target)]
 
 
 def test_disc_target_passes_folder_path(tmp_path):
     disc = tmp_path / "Movie Disc"
     (disc / "BDMV" / "STREAM").mkdir(parents=True)
     argv = playback.build_player_argv(Settings(), disc, platform="linux", which=which_for("mpv"))
-    assert argv == ["/usr/bin/mpv", str(disc)]
+    assert argv == ["/usr/bin/mpv", RESUME, str(disc)]
     assert argv[-1] == str(disc)  # folder, not a .m2ts inside it
 
 
@@ -147,7 +163,7 @@ def test_windows_player_via_which_name(tmp_path):
         return "C:\\Program Files\\mpv\\mpv.exe" if name == "mpv.exe" else None
 
     argv = playback.build_player_argv(Settings(player_preset="mpv"), target, platform="windows", which=_which)
-    assert argv == ["C:\\Program Files\\mpv\\mpv.exe", str(target)]
+    assert argv == ["C:\\Program Files\\mpv\\mpv.exe", RESUME, str(target)]
 
 
 # --- build_file_manager_argv ---------------------------------------------
@@ -228,7 +244,7 @@ def test_launch_player_uses_argv_list_no_shell(tmp_path, monkeypatch):
     monkeypatch.setattr(playback.subprocess, "Popen", FakePopen(record))
     target = tmp_path / "ep.mkv"
     argv = playback.launch_player(Settings(), target, platform="linux", which=which_for("mpv"))
-    assert argv == ["/usr/bin/mpv", str(target)]
+    assert argv == ["/usr/bin/mpv", RESUME, str(target)]
     assert len(record) == 1
     called_argv, kwargs = record[0]
     assert called_argv == argv
