@@ -61,7 +61,11 @@ def anilist_id_from_url(value) -> int | None:
 MATCH_THRESHOLD = 0.62
 TTL_AIRING = 6 * 3600
 TTL_FINISHED = 30 * 24 * 3600
-TTL_FAILURE = 3600  # documented retry-after-failure interval (not stored)
+TTL_FAILURE = 3600  # wait before an automatic refresh tries an entry again
+
+_RATE_LIMIT_WAIT = 60.0  # seconds, when AniList does not say how long
+_MAX_RATE_LIMIT_WAIT = 90.0
+_GIVE_UP_AFTER = 3  # entries in a row that could not reach AniList
 
 _BULK_PAGE_SIZE = 50
 _SEARCH_PER_PAGE = 10
@@ -249,6 +253,14 @@ def _entry_from_media(media) -> AniListEntry | None:
 # ---------------------------------------------------------------------------
 
 
+def _retry_after(headers) -> float:
+    """Seconds to wait after HTTP 429, from its ``Retry-After`` header."""
+    seconds = _safe_int(headers.get("Retry-After")) if headers is not None else None
+    if seconds is None or seconds <= 0:
+        return _RATE_LIMIT_WAIT
+    return min(float(seconds), _MAX_RATE_LIMIT_WAIT)
+
+
 def _default_transport(url: str, payload: dict, timeout: float) -> dict:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -285,6 +297,8 @@ class AniListClient:
         self._url = url
         self._timeout = float(timeout)
         self.last_error = ""
+        self.outage = False  # last call failed for reasons other than its id
+        self.retry_after = 0.0  # seconds to wait if the last call was rate limited
         self._last_call_at: float | None = None
         self._lock = threading.Lock()
 
@@ -299,10 +313,15 @@ class AniListClient:
                     now = self._clock()
             self._last_call_at = now
 
+    def wait(self, seconds: float) -> None:
+        self._sleep(seconds)
+
     # -- raw call ---------------------------------------------------------
     def _call(self, query: str, variables: dict) -> dict | None:
         """Return the GraphQL ``data`` dict, or None (setting last_error)."""
         self._throttle()
+        self.outage = False
+        self.retry_after = 0.0
         payload = {"query": query, "variables": variables}
         try:
             result = self._transport(self._url, payload, self._timeout)
@@ -315,9 +334,17 @@ class AniListClient:
             except Exception:
                 message = ""
             code = getattr(exc, "code", None)
+            self.outage = code != 404
+            if code == 429:
+                self.retry_after = _retry_after(exc.headers)
             self.last_error = message or (f"AniList HTTP {code}" if code is not None else "AniList HTTP error")
             return None
-        except Exception as exc:  # network errors, bad JSON, fake-transport errors
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            self.outage = True
+            self.last_error = "Could not reach AniList."
+            return None
+        except Exception as exc:  # bad JSON, fake-transport errors
+            self.outage = True
             self.last_error = str(exc) or exc.__class__.__name__
             return None
         if not isinstance(result, dict):
@@ -532,7 +559,7 @@ class MetaStore:
         self.path = Path(path)
         self.covers_dir = Path(covers_dir)
         self._opener = opener or _default_opener
-        self._lock = threading.Lock()
+        self.lock = threading.Lock()
 
     # -- raw record access ------------------------------------------------
     def _load(self) -> dict:
@@ -542,19 +569,57 @@ class MetaStore:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _load_for_update(self) -> dict:
+        """Like ``_load``, but never lets a write replace an unread file.
+
+        A damaged file is set aside; an unreadable one raises ``OSError``.
+        """
+        try:
+            data = state.read_json(self.path, {})
+        except (ValueError, RecursionError):
+            data = None
+        if isinstance(data, dict):
+            return data
+        state.set_aside(self.path)
+        return {}
+
+    def records(self) -> dict:
+        """All records in one read. Raises when the file cannot be read."""
+        with self.lock:
+            data = state.read_json(self.path, {})
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        return data
+
     def _save(self, data: dict) -> None:
         state.atomic_write_json(self.path, data)
 
     def get(self, key: str) -> dict | None:
-        with self._lock:
+        with self.lock:
             record = self._load().get(str(key))
         return record if isinstance(record, dict) else None
 
     def put(self, key: str, record: dict) -> None:
-        with self._lock:
-            data = self._load()
+        with self.lock:
+            data = self._load_for_update()
             data[str(key)] = record
             self._save(data)
+
+    def put_fetched(self, key: str, entry: AniListEntry, now: float, pinned_id: int | None) -> bool:
+        """Store *entry*, unless the pin changed while it was being fetched."""
+        with self.lock:
+            data = self._load_for_update()
+            record = data.get(str(key))
+            current = _safe_int(record.get("pinned_id")) if isinstance(record, dict) else None
+            if current != pinned_id:
+                return False
+            data[str(key)] = {
+                "pinned_id": pinned_id,
+                "meta": entry.to_dict(),
+                "fetched_at": float(now),
+            }
+            self._save(data)
+            return True
 
     # -- pins -------------------------------------------------------------
     def pinned_id(self, key: str) -> int | None:
@@ -565,8 +630,8 @@ class MetaStore:
         return _safe_int(record.get("pinned_id"))
 
     def set_pin(self, key: str, anilist_id: int, entry: AniListEntry, *, now: float | None = None) -> None:
-        with self._lock:
-            data = self._load()
+        with self.lock:
+            data = self._load_for_update()
             data[str(key)] = {
                 "pinned_id": int(anilist_id),
                 "meta": entry.to_dict() if entry is not None else None,
@@ -662,14 +727,6 @@ def _cached_entry(store: MetaStore, key: str) -> AniListEntry | None:
     return AniListEntry.from_dict(record.get("meta"))
 
 
-def _store_entry(store: MetaStore, key: str, entry: AniListEntry, now: float, pinned_id: int | None) -> None:
-    store.put(key, {
-        "pinned_id": pinned_id,
-        "meta": entry.to_dict(),
-        "fetched_at": float(now),
-    })
-
-
 def _match_restoring_apostrophes(client: AniListClient, entry) -> AniListEntry | None:
     """Retry an unmatched entry with lost apostrophes put back in its name."""
     folder_name = getattr(entry, "name", None) or Path(entry.path).name
@@ -700,6 +757,7 @@ def sync_entry(
     key: str,
     force: bool = False,
     now: float | None = None,
+    errors: list[str] | None = None,
 ) -> AniListEntry | None:
     """Refresh one entry's metadata.
 
@@ -707,7 +765,8 @@ def sync_entry(
     title candidates and pick the best match, then retry with lost
     apostrophes restored if nothing matched. On success the record is
     stored and the cover ensured. On failure the existing cached meta
-    (if any) is returned and the store is left untouched.
+    (if any) is returned, the store is left untouched, and the reason is
+    appended to *errors*. Finding no match is not a failure.
     """
     if now is None:
         now = time.time()
@@ -717,19 +776,22 @@ def sync_entry(
 
     pinned = store.pinned_id(key)
     fetched: AniListEntry | None = None
+    error = ""
     if pinned is not None:
         fetched = client.fetch_by_id(pinned)
+        error = client.last_error
     else:
         seen_queries: set[str] = set()
         candidates: list[AniListEntry] = []
-        search_failed = False
         for query in titles.title_candidates(entry):
             norm = titles.normalize_title(query)
             if norm in seen_queries:
                 continue
             seen_queries.add(norm)
             results = client.search(query)
-            search_failed = search_failed or bool(client.last_error)
+            error = client.last_error or error
+            if getattr(client, "retry_after", 0):
+                break  # sync_all waits, then tries this entry again
             if results:
                 candidates.extend(results)
                 picked = pick_best_match(entry, candidates)
@@ -744,15 +806,28 @@ def sync_entry(
                     break
         if fetched is None and candidates:
             fetched = pick_best_match(entry, candidates)
-        if fetched is None and not search_failed:
+        if fetched is None and not error:
             fetched = _match_restoring_apostrophes(client, entry)
+            error = client.last_error
 
     if fetched is None:
+        if error and errors is not None:
+            errors.append(error)
         return _cached_entry(store, key)
 
-    _store_entry(store, key, fetched, now, pinned)
+    if not store.put_fetched(key, fetched, now, pinned):
+        return _cached_entry(store, key)  # pinned by the user meanwhile
     store.ensure_cover(fetched)
     return fetched
+
+
+def _wait_out_rate_limit(client) -> bool:
+    """Sleep if the last call was rate limited; True when it is worth a retry."""
+    seconds = getattr(client, "retry_after", 0)
+    if not seconds:
+        return False
+    client.wait(seconds)
+    return True
 
 
 def sync_all(
@@ -762,13 +837,17 @@ def sync_all(
     *,
     force: bool = False,
     now: float | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict:
     """Bulk-refresh known ids, sync the rest individually.
 
     ``entries_with_keys`` is an iterable of ``(entry, key)`` pairs.
-    Returns ``{"done": n, "total": m}`` progress. Runs synchronously in
+    Returns ``{"done", "total", "failed", "error"}``: ``done`` counts entries
+    processed, ``error`` is the last failure's message. Runs synchronously in
     the calling thread; a failed bulk fetch degrades to per-entry
-    ``sync_entry`` (which itself never overwrites on failure).
+    ``sync_entry`` (which itself never overwrites on failure). Rate limits
+    are waited out, and after a few entries in a row that could not reach
+    AniList the rest are not tried.
     """
     if now is None:
         now = time.time()
@@ -792,26 +871,43 @@ def sync_all(
     if known_ids:
         try:
             bulk = client.fetch_bulk(known_ids)
+            if _wait_out_rate_limit(client):
+                bulk.update(client.fetch_bulk([i for i in known_ids if i not in bulk]))
         except Exception:
             bulk = {}
 
-    done = 0
-    for entry, key in pairs:
+    failed = 0
+    error = ""
+    outages = 0
+    for done, (entry, key) in enumerate(pairs):
+        if on_progress is not None:
+            on_progress(done, total)
         record = store.get(key)
         if not force and store.is_fresh(record, now):
-            done += 1
             continue
-        mid = store.pinned_id(key)
+        pinned = store.pinned_id(key)
+        mid = pinned
         if mid is None and record and isinstance(record.get("meta"), dict):
             mid = _safe_int(record["meta"].get("anilist_id"))
         fresh = bulk.get(mid) if mid is not None else None
         if fresh is not None:
-            _store_entry(store, key, fresh, now, store.pinned_id(key))
-            store.ensure_cover(fresh)
-            done += 1
+            if store.put_fetched(key, fresh, now, pinned):
+                store.ensure_cover(fresh)
+            continue
+        if outages >= _GIVE_UP_AFTER:
+            failed += 1
             continue
         # Unknown id, or bulk missed it: individual sync (pinned entries
         # retry by id; never overwrites cached data on failure).
-        sync_entry(client, store, entry, key=key, force=True, now=now)
-        done += 1
-    return {"done": done, "total": total}
+        errors: list[str] = []
+        sync_entry(client, store, entry, key=key, force=True, now=now, errors=errors)
+        if errors and _wait_out_rate_limit(client):
+            errors.clear()
+            sync_entry(client, store, entry, key=key, force=True, now=now, errors=errors)
+        if errors:
+            failed += 1
+            error = errors[-1]
+            outages = outages + 1 if getattr(client, "outage", False) else 0
+        else:
+            outages = 0
+    return {"done": total, "total": total, "failed": failed, "error": error}

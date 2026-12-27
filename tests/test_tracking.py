@@ -439,3 +439,11 @@ def test_history_trims_oversized_file_keeping_tail(entry_dir, tmp_path):
     records = tracking.read_history(history, limit=None)
     assert records[0]["to"] == 1  # newest (the set) kept
     assert all(r["name"] != pad or r["ts"] > 100 for r in records)
+
+
+def test_toggle_sets_a_damaged_favorites_file_aside(tmp_path):
+    fav_path = tmp_path / "favorites.json"
+    fav_path.write_text("{bad", encoding="utf-8")
+    assert tracking.toggle_favorite(fav_path, "/shows/A") is True
+    assert tracking.load_favorites(fav_path) == {"/shows/A"}
+    assert (tmp_path / "favorites.json.damaged").read_text(encoding="utf-8") == "{bad"

@@ -114,15 +114,33 @@
     return t ? t.charAt(0).toUpperCase() : "?";
   }
 
+  // ---------- remembered sort ----------
+  // Storage can be blocked by the browser; the sort then just resets.
+  function savedSort() {
+    try {
+      var saved = JSON.parse(localStorage.getItem("sort")) || {};
+      var known = Array.prototype.some.call($("#sort-select").options, function (o) {
+        return o.value === saved.by;
+      });
+      return { by: known ? saved.by : "title", dir: saved.dir === -1 ? -1 : 1 };
+    } catch (e) { return { by: "title", dir: 1 }; }
+  }
+  function saveSort() {
+    try {
+      localStorage.setItem("sort", JSON.stringify({ by: state.sort, dir: state.sortDir }));
+    } catch (e) { /* see above */ }
+  }
+
   // ---------- state ----------
+  var initialSort = savedSort();
   var state = {
     roots: [],
     entries: [],
     finished: [],
     tab: "all",
     query: "",
-    sort: "title",
-    sortDir: 1, // 1 asc, -1 desc
+    sort: initialSort.by,
+    sortDir: initialSort.dir, // 1 asc, -1 desc
     nameMode: "folder",
     lastWatchedByName: {}, // name -> newest ts, from /api/history
     selectedKey: null, // keyboard selection in the grid
@@ -178,6 +196,7 @@
       state.roots = data.roots || [];
       state.entries = data.entries || [];
       state.finished = data.finished || [];
+      showLibraryWarnings(data.warnings || []);
       if (state.roots.length === 0) {
         renderSetupRoots();
         showView("setup");
@@ -192,12 +211,21 @@
           if (!state.detailKey && state.roots.length) renderLibrary();
         });
         if (state.detailKey) refreshDetail(false);
+        refreshStale();
       }
       loadStats();
       return data;
     }).catch(function (err) {
       toastError(err);
     });
+  }
+
+  var shownWarnings = {}; // the library reloads often; say each thing once
+  function showLibraryWarnings(warnings) {
+    var fresh = warnings.filter(function (w) { return !shownWarnings[w]; });
+    if (!fresh.length) return;
+    fresh.forEach(function (w) { shownWarnings[w] = true; });
+    toast(fresh.join(" "), true);
   }
 
   function loadStats() {
@@ -370,7 +398,11 @@
         '" aria-label="' + esc(e.favorite ? "Unfavorite " : "Favorite ") + esc(e.title || e.name) +
         '" title="' + esc(e.favorite ? "Unfavorite" : "Favorite") + '">' +
         (e.favorite ? "♥" : "♡") + "</button>";
-      var next = e.next_on_disk ? '<div class="card-next">next ep ' + esc(e.next_on_disk) + "</div>" : "";
+      var next = e.next_on_disk
+        ? '<button type="button" class="card-next" data-key="' + esc(e.key) + '" data-item="' + e.next_index +
+          '" tabindex="-1" aria-label="' + esc("Play episode " + e.next_on_disk + " of " + (e.title || e.name)) +
+          '">▶ Play ep ' + esc(e.next_on_disk) + "</button>"
+        : "";
       return '<div class="card' + (state.selectedKey === e.key ? " selected" : "") + '" role="option" tabindex="-1" data-key="' + esc(e.key) + '" data-index="' + i + '">' +
         '<div class="cover-plate">' + cover + airingChip(e) + stamp + favBtn + "</div>" +
         '<div class="card-title">' + esc(e.title || e.name) + "</div>" +
@@ -390,6 +422,12 @@
       card.addEventListener("click", function () {
         selectEntry(card.getAttribute("data-key"), false);
         openDetail(card.getAttribute("data-key"));
+      });
+    });
+    grid.querySelectorAll(".card-next").forEach(function (btn) {
+      btn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        playItem(btn.getAttribute("data-key"), Number(btn.getAttribute("data-item")));
       });
     });
     grid.querySelectorAll(".card-fav").forEach(function (btn) {
@@ -599,6 +637,9 @@
         '<input type="number" id="watch-set-input" min="0" value="' + esc(show.watched) + '" aria-label="Set watched count">' +
         '<button type="button" id="watch-set">Set</button>' +
         '<button type="button" id="watch-undo" title="Undo last progress change (u)">Undo</button>' +
+        (show.next_on_disk
+          ? '<button type="button" id="play-next-btn" class="primary">▶ Play ep ' + esc(show.next_on_disk) + "</button>"
+          : "") +
       "</div>" +
       '<div class="band" aria-label="Finish controls">' +
         '<span class="band-label">FINISHED</span>' + finishBand +
@@ -672,6 +713,11 @@
       .catch(toastError);
   }
 
+  function playItem(key, index) {
+    return api("/api/play", { method: "POST", body: { key: key, item_index: index } })
+      .then(function () { toast("Playing…"); }).catch(toastError);
+  }
+
   function openExternal(kind, query) {
     var body = { kind: kind };
     if (kind === "anilist" && state.detailKey) body.key = state.detailKey;
@@ -703,6 +749,8 @@
       if (ev.key === "Enter") { ev.preventDefault(); $("#watch-set").click(); }
     });
     $("#watch-undo").onclick = undoWatched;
+    var playNext = $("#play-next-btn");
+    if (playNext) playNext.onclick = function () { playItem(show.key, show.next_index); };
 
     var finishBtn = $("#finish-btn");
     if (finishBtn) finishBtn.onclick = function () {
@@ -742,7 +790,11 @@
     $("#refresh-one-btn").onclick = function () {
       toast("Refreshing metadata…");
       api("/api/refresh-one", { method: "POST", body: { key: show.key } })
-        .then(function () { return afterDetailMutation("Metadata refreshed."); })
+        .then(function (r) {
+          return afterDetailMutation(r.matched
+            ? "Metadata refreshed."
+            : "No matching AniList entry found. You can pin one yourself.");
+        })
         .catch(toastError);
     };
     $("#delete-watched-btn").onclick = function () {
@@ -769,10 +821,7 @@
       var deleteBtn = $(".ep-delete", row);
       if (deleteBtn) deleteBtn.onclick = function () { openDeleteDialog(show, [item], "row"); };
       var playBtn = $(".ep-play", row);
-      if (playBtn) playBtn.onclick = function () {
-        api("/api/play", { method: "POST", body: { key: show.key, item_index: idx } })
-          .then(function () { toast("Playing…"); }).catch(toastError);
-      };
+      if (playBtn) playBtn.onclick = function () { playItem(show.key, idx); };
       var revealBtn = $(".ep-reveal", row);
       if (revealBtn) revealBtn.onclick = function () {
         api("/api/open-folder", { method: "POST", body: { key: show.key, item_index: idx } })
@@ -1583,19 +1632,49 @@
 
   $("#refresh-btn").addEventListener("click", function () {
     api("/api/refresh", { method: "POST", body: {} })
-      .then(function () { toast("Refreshing metadata in the background…"); pollSync(); })
+      .then(function () {
+        toast("Refreshing metadata in the background…");
+        syncAsked = true;
+        pollSync();
+      })
       .catch(toastError);
   });
+
+  // Asks for details that are out of date. The server decides which, and
+  // tries each show at most once an hour, so this is cheap to call often.
+  function refreshStale() {
+    api("/api/refresh", { method: "POST", body: { stale_only: true } })
+      .then(function (r) { if (r.syncing) pollSync(); })
+      .catch(function () { /* saved details stay on screen */ });
+  }
+  setInterval(function () { if (state.roots.length) refreshStale(); }, 600000);
+
+  var syncAsked = false; // the user pressed the button, so show progress
+  var syncPolling = false;
   function pollSync() {
+    if (syncPolling) return;
+    syncPolling = true;
+    checkSync();
+  }
+  function checkSync() {
     api("/api/sync").then(function (s) {
       if (s.syncing) {
-        toast("Refreshing metadata… " + s.done + "/" + s.total);
-        setTimeout(pollSync, 1200);
-      } else {
-        toast("Metadata refreshed.");
-        loadLibrary();
+        if (syncAsked) toast("Refreshing metadata… " + s.done + "/" + s.total);
+        setTimeout(checkSync, 1200);
+        return;
       }
-    }).catch(function () { /* ignore */ });
+      var asked = syncAsked;
+      syncPolling = false;
+      syncAsked = false;
+      loadLibrary().then(function () {
+        if (s.failed) {
+          toast("Details not refreshed for " + s.failed + " of " + s.total +
+            " show" + (s.total === 1 ? "" : "s") + ": " + s.error, true);
+        } else if (asked) {
+          toast("Metadata refreshed.");
+        }
+      });
+    }).catch(function () { syncPolling = false; syncAsked = false; });
   }
 
   $("#livechart-btn").addEventListener("click", function () { openExternal("livechart"); });
@@ -1631,11 +1710,18 @@
 
   $("#sort-select").addEventListener("change", function (ev) {
     state.sort = ev.target.value;
+    saveSort();
     renderLibrary();
   });
-  $("#sort-dir-btn").addEventListener("click", function (ev) {
+  function syncSortControls() {
+    $("#sort-select").value = state.sort;
+    $("#sort-dir-btn").textContent = state.sortDir === 1 ? "Asc" : "Desc";
+  }
+  syncSortControls();
+  $("#sort-dir-btn").addEventListener("click", function () {
     state.sortDir = state.sortDir === 1 ? -1 : 1;
-    ev.target.textContent = state.sortDir === 1 ? "Asc" : "Desc";
+    saveSort();
+    syncSortControls();
     renderLibrary();
   });
 

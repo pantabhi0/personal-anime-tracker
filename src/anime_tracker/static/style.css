@@ -260,7 +260,10 @@ main { padding: 0 20px 32px; }
 .progress-rule { height: 3px; background: var(--line); margin-top: 8px; }
 .progress-rule > div { height: 3px; background: var(--accent); }
 .progress-rule.complete > div { background: var(--ok); }
-.card-next { color: var(--accent-text); font-family: var(--font-mono); font-size: 11px; margin-top: 5px; }
+.card-next {
+  color: var(--accent-text); font-family: var(--font-mono); font-size: 11px;
+  margin-top: 8px; padding: 4px 8px;
+}
 .finished-stamp {
   position: absolute; top: 46px; right: 8px;
   border: 1px solid var(--ok); color: var(--ok);

@@ -30,6 +30,12 @@ def read_json(path: Path, default: Any) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def set_aside(path: Path) -> None:
+    """Rename a damaged file to ``<name>.damaged`` so a write cannot destroy it."""
+    path = Path(path)
+    os.replace(path, path.with_name(path.name + ".damaged"))
+
+
 def atomic_write_json(path: Path, obj: Any) -> None:
     """Write *obj* as JSON to *path* atomically (tempfile + os.replace)."""
     path = Path(path)
