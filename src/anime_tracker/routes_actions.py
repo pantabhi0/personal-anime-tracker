@@ -242,12 +242,14 @@ def register(app, services: TrackerServices) -> None:
                     exc_info=True,
                 )
             try:
-                moves.migrate_entry_state(
-                    meta_path=services.meta_path,
-                    favorites_path=services.favorites_path,
-                    old_key=old_key,
-                    new_key=new_key,
-                )
+                # A background refresh writes the same file.
+                with services.meta_store.lock:
+                    moves.migrate_entry_state(
+                        meta_path=services.meta_path,
+                        favorites_path=services.favorites_path,
+                        old_key=old_key,
+                        new_key=new_key,
+                    )
             except _STATE_ERRORS:
                 details_failed = True
                 app.logger.warning(

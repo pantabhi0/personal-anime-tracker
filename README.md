@@ -159,6 +159,13 @@ a good cached entry — shows you've already matched keep displaying offline
 and through AniList outages. Brand-new unmatched folders need a successful
 AniList fetch (internet) to gain a cover, total, and synopsis.
 
+While the app is open in your browser, it refreshes new folders and
+out-of-date details by itself: airing shows after 6 hours, the rest after
+30 days. A show that could not be refreshed or matched is tried again after
+an hour. **Refresh meta** and a show's **Refresh metadata** do it right away.
+AniList limits how fast it can be asked, so a large new library takes a few
+minutes.
+
 ## Settings
 
 Open **Settings** in the app to change:
@@ -216,9 +223,7 @@ network), so they never touch your real library.
 
 ## Roadmap / ideas
 
-Post-v1 ideas include read-only media support, a metadata-provider
-fallback, LAN access with authentication, playlist-level BDMV rows,
-backup/restore, and macOS support. None of that is v1 scope.
+The main post-v1 idea is a metadata-provider fallback. It is not v1 scope.
 
 ## License
 

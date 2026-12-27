@@ -472,7 +472,11 @@ def save_favorites(path: Path, keys) -> None:
 def toggle_favorite(path: Path, key: str) -> bool:
     """Toggle *key* in the favorites file; returns its new state."""
     with _LOCK:
-        favorites = load_favorites(path)
+        try:
+            favorites = load_favorites(path)
+        except (ValueError, RecursionError):
+            state.set_aside(path)
+            favorites = set()
         if key in favorites:
             favorites.discard(key)
             save_favorites(path, favorites)

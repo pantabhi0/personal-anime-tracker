@@ -122,6 +122,11 @@ class TrackerServices:
     sync_event: threading.Event = field(default_factory=threading.Event, repr=False)
     sync_done: int = 0
     sync_total: int = 0
+    sync_failed: int = 0
+    sync_error: str = ""
+    sync_forced: bool = False  # the running sync covers every entry
+    sync_rerun: bool = False  # a full refresh was asked for during a partial one
+    sync_attempts: dict[str, float] = field(default_factory=dict, repr=False)
 
     @property
     def meta_path(self) -> Path:
@@ -210,11 +215,42 @@ def require_entry(services: TrackerServices, key):
 # ---------------------------------------------------------------------------
 
 
-def _meta_for(services: TrackerServices, key: str) -> metadata.AniListEntry | None:
-    record = services.meta_store.get(key)
-    if not record:
-        return None
-    return metadata.AniListEntry.from_dict(record.get("meta"))
+_FAVORITES_UNREADABLE = (
+    "Your favorites could not be read, so none are shown. A damaged file is kept "
+    "as favorites.json.damaged when you next add a favorite."
+)
+_DETAILS_UNREADABLE = (
+    "The saved show details could not be read, so they will be downloaded again. "
+    "Shows you pinned may need pinning again. A damaged file is kept as "
+    "meta.json.damaged."
+)
+_READ_ERRORS = (OSError, ValueError, RecursionError)
+
+
+@dataclass
+class ViewState:
+    """State files read once, for building any number of entry views."""
+
+    records: dict
+    finished: dict[str, dict]
+    favorites: set[str]
+    warnings: list[str]
+
+
+def read_view_state(services: TrackerServices) -> ViewState:
+    warnings = []
+    try:
+        records = services.meta_store.records()
+    except _READ_ERRORS:
+        records = {}
+        warnings.append(_DETAILS_UNREADABLE)
+    try:
+        favorites = tracking.load_favorites(services.favorites_path)
+    except _READ_ERRORS:
+        favorites = set()
+        warnings.append(_FAVORITES_UNREADABLE)
+    finished = tracking.finished_summary(tracking.read_finished(services.finished_path))
+    return ViewState(records, finished, favorites, warnings)
 
 
 def _display_title(services: TrackerServices, entry, meta_entry) -> str:
@@ -227,14 +263,18 @@ def _display_title(services: TrackerServices, entry, meta_entry) -> str:
     return entry.name
 
 
-def entry_view(services: TrackerServices, entry) -> dict:
+def entry_view(services: TrackerServices, entry, view_state: ViewState | None = None) -> dict:
+    if view_state is None:
+        view_state = read_view_state(services)
     key = tracking.entry_key(entry)
-    meta_entry = _meta_for(services, key)
-    finished = tracking.finished_summary(
-        tracking.read_finished(services.finished_path)
-    ).get(key)
+    record = view_state.records.get(key)
+    meta_entry = (
+        metadata.AniListEntry.from_dict(record.get("meta"))
+        if isinstance(record, dict)
+        else None
+    )
+    finished = view_state.finished.get(key)
     is_finished = bool(finished and finished.get("finished"))
-    favorites = tracking.load_favorites(services.favorites_path)
     cover = None
     if meta_entry is not None and metadata.cover_path(
         services.covers_dir, meta_entry.anilist_id
@@ -248,6 +288,8 @@ def entry_view(services: TrackerServices, entry) -> dict:
         if item.episode is not None
     ]
     latest_downloaded = max(episodes) if episodes else None
+    numbers = entry.numbers
+    next_number = min((n for n in numbers if n > watched), default=None)
     return {
         "key": key,
         "name": entry.name,
@@ -269,9 +311,10 @@ def entry_view(services: TrackerServices, entry) -> dict:
         "available": available,
         "known": entry.known,
         "latest_downloaded": latest_downloaded,
-        "next_on_disk": min((n for n in entry.numbers if n > watched), default=None),
+        "next_on_disk": next_number,
+        "next_index": numbers.index(next_number) if next_number is not None else None,
         "cover": cover,
-        "favorite": key in favorites,
+        "favorite": key in view_state.favorites,
         "finished": is_finished,
         "finished_at": finished.get("finished_at") if is_finished else None,
         "rewatches": int(finished.get("rewatches") or 0) if finished else 0,

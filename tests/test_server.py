@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1258,3 +1259,118 @@ def test_latest_downloaded_ignores_unnumbered_items(client, tmp_path, make_files
     entry = http.get("/api/library").get_json()["entries"][0]
     assert entry["available"] == 2
     assert entry["latest_downloaded"] == 7
+
+
+# ---------------------------------------------------------------------------
+# automatic refresh, damaged files, next episode
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_sync(http):
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        status = http.get("/api/sync").get_json()
+        if not status["syncing"]:
+            return status
+        time.sleep(0.02)
+    raise AssertionError("sync did not finish")
+
+
+def test_stale_refresh_fetches_new_folder_then_waits(library_client):
+    http, fake, _key = library_client
+    assert http.post("/api/refresh", json={"stale_only": True}).get_json()["started"] is True
+    _wait_for_sync(http)
+    assert http.get("/api/library").get_json()["entries"][0]["total"] == 2
+    # Still lacks a cover, so it is not fresh, but was tried within the hour.
+    calls = len(fake.search_calls) + len(fake.bulk_calls)
+    body = http.post("/api/refresh", json={"stale_only": True}).get_json()
+    assert body["started"] is False and body["syncing"] is False
+    attempts = _services(http).sync_attempts
+    for key in attempts:
+        attempts[key] -= metadata.TTL_FAILURE
+    assert http.post("/api/refresh", json={"stale_only": True}).get_json()["started"] is True
+    _wait_for_sync(http)
+    assert len(fake.search_calls) + len(fake.bulk_calls) > calls
+
+
+def test_stale_refresh_leaves_fresh_details_alone(library_client):
+    http, _fake, key = library_client
+    services = _services(http)
+    entry = meta()
+    entry.cover_url = "https://x/1.jpg"
+    services.covers_dir.mkdir(parents=True, exist_ok=True)
+    (services.covers_dir / "1.jpg").write_bytes(b"x")
+    services.meta_store.set_pin(key, 1, entry)
+    assert http.post("/api/refresh", json={"stale_only": True}).get_json()["started"] is False
+
+
+def test_full_refresh_during_a_partial_one_runs_afterwards(library_client, monkeypatch):
+    http, _fake, _key = library_client
+    release = threading.Event()
+    runs = []
+
+    def slow_sync(client, store, pairs, **kwargs):
+        runs.append(len(pairs))
+        assert release.wait(10)
+        return {"done": len(pairs), "total": len(pairs), "failed": 0, "error": ""}
+
+    monkeypatch.setattr(metadata, "sync_all", slow_sync)
+    http.post("/api/refresh", json={"stale_only": True})
+    assert http.post("/api/refresh", json={}).get_json()["started"] is False
+    release.set()
+    _wait_for_sync(http)
+    assert runs == [1, 1]
+
+
+def test_sync_status_reports_failures(library_client, monkeypatch):
+    http, fake, _key = library_client
+    fake.search_results = []
+    fake.last_error = "Could not reach AniList."
+    http.post("/api/refresh", json={})
+    status = _wait_for_sync(http)
+    assert (status["failed"], status["error"]) == (1, "Could not reach AniList.")
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(metadata, "sync_all", broken)
+    http.post("/api/refresh", json={})
+    assert _wait_for_sync(http)["failed"] == 1
+
+
+def test_refresh_one_reports_failure_and_missing_match(library_client):
+    http, fake, key = library_client
+    fake.search_results = []
+    resp = http.post("/api/refresh-one", json={"key": key})
+    assert resp.status_code == 200 and resp.get_json()["matched"] is False
+    fake.last_error = "Could not reach AniList."
+    resp = http.post("/api/refresh-one", json={"key": key})
+    assert resp.status_code == 502
+    assert "Could not reach AniList." in resp.get_json()["error"]
+
+
+@pytest.mark.parametrize("name", ["favorites.json", "meta.json"])
+def test_damaged_state_file_warns_but_serves_library(library_client, name):
+    http, _fake, key = library_client
+    assert http.get("/api/library").get_json()["warnings"] == []
+    data_dir = _services(http).data_dir
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / name).write_text("{bad", encoding="utf-8")
+    body = http.get("/api/library").get_json()
+    assert len(body["entries"]) == 1
+    assert len(body["warnings"]) == 1 and f"{name}.damaged" in body["warnings"][0]
+    assert http.get("/api/show", query_string={"key": key}).status_code == 200
+
+
+def test_next_index_plays_the_next_unwatched_episode(library_client, launcher):
+    http, _fake, key = library_client
+    http.post("/api/watched", json={"key": key, "count": 1})
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert (entry["next_on_disk"], entry["next_index"]) == (2, 1)
+    http.put("/api/settings", json={"player_preset": "custom", "player_custom_path": sys.executable})
+    resp = http.post("/api/play", json={"key": key, "item_index": entry["next_index"]})
+    assert resp.status_code == 200
+    assert launcher.calls[-1][-1].endswith(EP2)
+    http.post("/api/watched", json={"key": key, "count": 2})
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["next_on_disk"] is None and entry["next_index"] is None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -502,9 +503,9 @@ def test_sync_all_bulk_and_progress(tmp_path):
     client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
     store._opener = lambda url, timeout=10: b"jpeg"
     progress = metadata.sync_all(client, store, [(make_entry("One Piece"), "k1")], now=3000.0)
-    assert progress == {"done": 1, "total": 1}
+    assert progress == {"done": 1, "total": 1, "failed": 0, "error": ""}
     assert store.get("k1")["fetched_at"] == 3000.0
-    assert metadata.sync_all(client, store, []) == {"done": 0, "total": 0}
+    assert metadata.sync_all(client, store, []) == {"done": 0, "total": 0, "failed": 0, "error": ""}
 
 
 def test_corrupt_pinned_id_is_none_not_raise(tmp_path):
@@ -548,7 +549,7 @@ def test_sync_all_corrupt_pin_and_meta_id_do_not_raise(tmp_path):
 
     client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
     progress = metadata.sync_all(client, store, [(make_entry("One Piece"), "k1")], now=3000.0)
-    assert progress == {"done": 1, "total": 1}
+    assert progress == {"done": 1, "total": 1, "failed": 0, "error": ""}
     assert store.get("k1")["meta"]["anilist_id"] == 21
 
 
@@ -677,3 +678,81 @@ def test_sync_failed_variant_search_stops(tmp_path):
     client = fake_anilist({}, failing={"Cat's Dogs"})
     assert sync_folder(tmp_path, client, "Cats Dogs") is None
     assert client.queries[-1] == "Cat's Dogs"
+
+
+# ---------------------------------------------------------------- failures while syncing
+
+def _http_error(code, headers=None):
+    return urllib.error.HTTPError("https://x", code, "err", headers or {}, None)
+
+
+def _pairs(*names):
+    return [(make_entry(name), name) for name in names]
+
+
+def test_sync_entry_reports_failure_but_not_a_missing_match(tmp_path):
+    errors = []
+    down = metadata.AniListClient(
+        transport=recording_transport(lambda p, n: urllib.error.URLError("dns")), min_interval=0)
+    assert metadata.sync_entry(down, _store(tmp_path), make_entry("One Piece"), key="k", errors=errors) is None
+    assert errors == ["Could not reach AniList."]
+    empty = metadata.AniListClient(
+        transport=recording_transport(lambda p, n: {"data": {"Page": {"media": []}}}), min_interval=0)
+    errors.clear()
+    assert metadata.sync_entry(empty, _store(tmp_path), make_entry("One Piece"), key="k", errors=errors) is None
+    assert errors == []
+
+
+def test_sync_all_waits_out_a_rate_limit(tmp_path):
+    clock = FakeClock()
+    def payload_fn(payload, n):
+        return _http_error(429, {"Retry-After": "30"}) if n == 1 else {"data": {"Page": {"media": [media_dict()]}}}
+    client = metadata.AniListClient(
+        transport=recording_transport(payload_fn), min_interval=0, clock=clock.time, sleep=clock.sleep)
+    store = _store(tmp_path)
+    store._opener = lambda url, timeout=10: b"jpeg"
+    result = metadata.sync_all(client, store, _pairs("One Piece"))
+    assert clock.sleeps == [30.0]
+    assert result["failed"] == 0
+    assert store.get("One Piece")["meta"]["anilist_id"] == 21
+
+
+def test_sync_all_gives_up_when_anilist_is_down(tmp_path):
+    transport = recording_transport(lambda p, n: urllib.error.URLError("dns"))
+    client = metadata.AniListClient(transport=transport, min_interval=0)
+    result = metadata.sync_all(client, _store(tmp_path), _pairs("A", "B", "C", "D", "E", "F"))
+    assert result == {"done": 6, "total": 6, "failed": 6, "error": "Could not reach AniList."}
+    assert len(transport.calls) == 6  # two searches each for three entries
+
+
+def test_sync_all_keeps_going_past_ids_anilist_does_not_know(tmp_path):
+    store = _store(tmp_path)
+    names = ["A", "B", "C", "D"]
+    for i, name in enumerate(names):
+        store.set_pin(name, i + 1, _entry_obj(i + 1, name), now=0)
+    def payload_fn(payload, n):
+        return {"data": {"Page": {"media": []}}} if "ids" in payload["variables"] else _http_error(404)
+    transport = recording_transport(payload_fn)
+    client = metadata.AniListClient(transport=transport, min_interval=0)
+    result = metadata.sync_all(client, store, _pairs(*names))
+    assert result["failed"] == 4
+    assert len(transport.calls) == 5  # one bulk, then every pin
+
+
+def test_sync_does_not_undo_a_pin_made_meanwhile(tmp_path):
+    store = _store(tmp_path)
+    def payload_fn(payload, n):
+        store.set_pin("k", 99, _entry_obj(99, "Chosen"))
+        return {"data": {"Page": {"media": [media_dict()]}}}
+    client = metadata.AniListClient(transport=recording_transport(payload_fn), min_interval=0)
+    result = metadata.sync_entry(client, store, make_entry("One Piece"), key="k", force=True)
+    assert store.pinned_id("k") == 99
+    assert result.anilist_id == 99
+
+
+def test_damaged_store_is_set_aside_not_overwritten(tmp_path):
+    store = _store(tmp_path)
+    store.path.write_text("{bad", encoding="utf-8")
+    store.put("k", {"pinned_id": 1})
+    assert store.get("k") == {"pinned_id": 1}
+    assert (tmp_path / "meta.json.damaged").read_text(encoding="utf-8") == "{bad"

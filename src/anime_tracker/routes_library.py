@@ -12,6 +12,7 @@ from anime_tracker.app import (
     entry_view,
     error_response,
     finished_view,
+    read_view_state,
     require_entry,
 )
 from anime_tracker.routes_delete import delete_refusal
@@ -39,7 +40,8 @@ def register(app, services: TrackerServices) -> None:
 
     @bp.get("/api/library")
     def library():
-        entries = [entry_view(services, e) for e in services.get_entries()]
+        view_state = read_view_state(services)
+        entries = [entry_view(services, e, view_state) for e in services.get_entries()]
         return jsonify(
             {
                 "roots": [
@@ -47,6 +49,7 @@ def register(app, services: TrackerServices) -> None:
                 ],
                 "entries": entries,
                 "finished": finished_view(services),
+                "warnings": view_state.warnings,
             }
         )
 
