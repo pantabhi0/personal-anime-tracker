@@ -501,6 +501,7 @@ def pick_best_match(entry, candidates: list[AniListEntry]) -> AniListEntry | Non
     Season agreement is heavily weighted: a known season mismatch is
     penalized so a season-less first-season entry cannot beat the exact
     season entry, and a lone wrong-season candidate stays unmatched.
+    On equal scores, a candidate's own title beats a synonym.
     """
     if not candidates:
         return None
@@ -513,8 +514,10 @@ def pick_best_match(entry, candidates: list[AniListEntry]) -> AniListEntry | Non
 
     best: AniListEntry | None = None
     best_score = 0.0
+    best_is_synonym = False
     for candidate in candidates:
         score = 0.0
+        is_synonym = False
         best_pair: tuple[str, str] | None = None  # (query_norm, cand_norm)
         for cand_title in _candidate_titles(candidate):
             cand_norm = titles.normalize_title(cand_title)
@@ -525,6 +528,9 @@ def pick_best_match(entry, candidates: list[AniListEntry]) -> AniListEntry | Non
                 if pair_score > score:
                     score = pair_score
                     best_pair = (query_norm, cand_norm)
+                    is_synonym = cand_title not in (
+                        candidate.title_romaji, candidate.title_english, candidate.title_native
+                    )
         if score == 0.0 or best_pair is None:
             continue
         cand_season = _candidate_season(candidate)
@@ -552,9 +558,10 @@ def pick_best_match(entry, candidates: list[AniListEntry]) -> AniListEntry | Non
             # modest season suffix.
             if len(query_norm) and len(cand_norm) / len(query_norm) > 1.5:
                 score *= 0.5
-        if score > best_score:
+        if score > best_score or (score == best_score and best_is_synonym and not is_synonym):
             best = candidate
             best_score = score
+            best_is_synonym = is_synonym
     if best is None or best_score < MATCH_THRESHOLD:
         return None
     return best
