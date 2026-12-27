@@ -27,6 +27,7 @@ _ALLOWED_FIELDS = {
     "file_manager_preset",
     "file_manager_custom_path",
     "open_browser",
+    "resume_playback",
     "name_mode",
 }
 
@@ -40,6 +41,7 @@ def _settings_payload(services: TrackerServices) -> dict:
         "file_manager_preset": s.file_manager_preset,
         "file_manager_custom_path": s.file_manager_custom_path,
         "open_browser": s.open_browser,
+        "resume_playback": s.resume_playback,
         "name_mode": s.name_mode,
         "config_dir": str(services.config_dir),
         "data_dir": str(services.data_dir),
@@ -98,11 +100,12 @@ def register(app, services: TrackerServices) -> None:
                 if value is not None and not isinstance(value, str):
                     return error_response(f"{field_name} must be a string or null.", 400)
                 updates[field_name] = value
-        if "open_browser" in body:
-            # Real bool only — reject coercion traps like "false"/1/0.
-            if not isinstance(body["open_browser"], bool):
-                return error_response("open_browser must be true or false.", 400)
-            updates["open_browser"] = body["open_browser"]
+        for field_name in ("open_browser", "resume_playback"):
+            if field_name in body:
+                # Real bool only — reject coercion traps like "false"/1/0.
+                if not isinstance(body[field_name], bool):
+                    return error_response(f"{field_name} must be true or false.", 400)
+                updates[field_name] = body[field_name]
         if "name_mode" in body:
             mode = body["name_mode"]
             if not isinstance(mode, str) or mode not in NAME_MODES:

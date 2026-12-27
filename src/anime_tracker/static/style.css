@@ -270,6 +270,9 @@ main { padding: 0 20px 32px; }
   font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.08em;
   padding: 2px 6px; background: var(--ink-1);
 }
+.hold-stamp { border-color: var(--muted); color: var(--muted); }
+.card-missing { color: var(--muted); font-size: 12px; margin-top: 6px; }
+.missing-note { margin: 16px 0 0; }
 .airing-chip {
   position: absolute; top: 8px; left: 8px;
   border: 1px solid var(--line); color: var(--muted);

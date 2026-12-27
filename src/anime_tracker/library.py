@@ -207,6 +207,42 @@ def number_items(items: list[PlayableItem], deleted: list[PlayableItem]) -> list
     ]
 
 
+# "01-02", "E01-E02" and "S01E01E02": one file holding several episodes.
+# A lookahead, so that "S01E01" does not use up the "01" that starts the span.
+_EPISODE_SPAN_RE = re.compile(
+    r"(?<!\d)(?=(\d{1,4})(?:[-~+&][Ee]?|[Ee])(\d{1,4})(?!\d))"
+)
+
+# More missing than this means a number in a file name was not an episode.
+_MAX_MISSING = 100
+
+
+def _episodes_held(item: PlayableItem) -> set[int]:
+    held = {item.episode}
+    for first, last in _EPISODE_SPAN_RE.findall(Path(item.label).stem):
+        if int(first) == item.episode:
+            held.update(range(int(first), int(last) + 1))
+    return held
+
+
+def missing_episodes(entry: Entry, total: int | None) -> list[int]:
+    """Unwatched episodes missing below the highest one on disk.
+
+    Looks only at files directly in the entry folder, and returns nothing
+    when any of them has no readable number. Episodes the app deleted are not
+    missing. Those before the first file count only when *total* shows that
+    the numbering starts at 1, not where an earlier season ended.
+    """
+    items = [i for i in (*entry.items, *entry.deleted) if i.group == "."]
+    if not items or any(i.episode is None or i.kind != "file" for i in items):
+        return []
+    held = set().union(*(_episodes_held(i) for i in items))
+    highest = max(i.episode for i in items)
+    first = 1 if total is not None and highest <= total else min(held)
+    missing = [n for n in range(max(first, entry.watched + 1), highest) if n not in held]
+    return missing if len(missing) <= _MAX_MISSING else []
+
+
 # ---------------------------------------------------------------------------
 # Progress parsing
 # ---------------------------------------------------------------------------

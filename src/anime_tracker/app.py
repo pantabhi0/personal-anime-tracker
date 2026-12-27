@@ -137,6 +137,10 @@ class TrackerServices:
         return self.data_dir / "favorites.json"
 
     @property
+    def flags_path(self) -> Path:
+        return self.data_dir / "flags.json"
+
+    @property
     def history_path(self) -> Path:
         return self.data_dir / "history.jsonl"
 
@@ -224,6 +228,10 @@ _DETAILS_UNREADABLE = (
     "Shows you pinned may need pinning again. A damaged file is kept as "
     "meta.json.damaged."
 )
+_FLAGS_UNREADABLE = (
+    "The list of shows on hold could not be read, so none are marked. A damaged "
+    "file is kept as flags.json.damaged when you next put a show on hold."
+)
 _READ_ERRORS = (OSError, ValueError, RecursionError)
 
 
@@ -234,6 +242,7 @@ class ViewState:
     records: dict
     finished: dict[str, dict]
     favorites: set[str]
+    flags: dict[str, dict]
     warnings: list[str]
 
 
@@ -249,8 +258,13 @@ def read_view_state(services: TrackerServices) -> ViewState:
     except _READ_ERRORS:
         favorites = set()
         warnings.append(_FAVORITES_UNREADABLE)
+    try:
+        flags = tracking.load_flags(services.flags_path)
+    except _READ_ERRORS:
+        flags = {}
+        warnings.append(_FLAGS_UNREADABLE)
     finished = tracking.finished_summary(tracking.read_finished(services.finished_path))
-    return ViewState(records, finished, favorites, warnings)
+    return ViewState(records, finished, favorites, flags, warnings)
 
 
 def _display_title(services: TrackerServices, entry, meta_entry) -> str:
@@ -290,6 +304,8 @@ def entry_view(services: TrackerServices, entry, view_state: ViewState | None = 
     latest_downloaded = max(episodes) if episodes else None
     numbers = entry.numbers
     next_number = min((n for n in numbers if n > watched), default=None)
+    total = meta_entry.total_episodes if meta_entry else None
+    flags = view_state.flags.get(key, {})
     return {
         "key": key,
         "name": entry.name,
@@ -305,12 +321,16 @@ def entry_view(services: TrackerServices, entry, view_state: ViewState | None = 
         "description": meta_entry.description if meta_entry else None,
         "next_airing_at": meta_entry.next_airing_at if meta_entry else None,
         "next_episode": meta_entry.next_episode if meta_entry else None,
-        "total": meta_entry.total_episodes if meta_entry else None,
+        "total": total,
         "genres": list(meta_entry.genres) if meta_entry else [],
         "watched": watched,
         "available": available,
         "known": entry.known,
         "latest_downloaded": latest_downloaded,
+        "size": sum(item.size for item in entry.items),
+        "missing": library_mod.missing_episodes(entry, total),
+        "hide_missing": bool(flags.get("hide_missing")),
+        "on_hold": bool(flags.get("on_hold")),
         "next_on_disk": next_number,
         "next_index": numbers.index(next_number) if next_number is not None else None,
         "cover": cover,

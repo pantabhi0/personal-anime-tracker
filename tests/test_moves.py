@@ -320,6 +320,7 @@ def test_migrate_entry_state_moves_meta_and_favorites_only(tmp_path):
     finished_path.write_bytes(finished_bytes)
 
     moves.migrate_entry_state(
+        flags_path=tmp_path / "flags.json",
         meta_path=meta_path, favorites_path=fav_path, old_key=old_key, new_key=new_key
     )
 
@@ -336,6 +337,7 @@ def test_migrate_entry_state_moves_meta_and_favorites_only(tmp_path):
 
 def test_migrate_entry_state_missing_files_are_fine(tmp_path):
     moves.migrate_entry_state(
+        flags_path=tmp_path / "flags.json",
         meta_path=tmp_path / "no-meta.json",
         favorites_path=tmp_path / "no-favorites.json",
         old_key="old",
@@ -349,6 +351,7 @@ def test_migrate_entry_state_same_key_is_noop(tmp_path):
     meta_path = tmp_path / "meta.json"
     state.atomic_write_json(meta_path, {"k": {"v": 1}})
     moves.migrate_entry_state(
+        flags_path=tmp_path / "flags.json",
         meta_path=meta_path, favorites_path=tmp_path / "f.json", old_key="k", new_key="k"
     )
     assert state.read_json(meta_path, None) == {"k": {"v": 1}}
@@ -365,6 +368,7 @@ def test_migrate_entry_state_documented_overwrite_of_existing_new_key(tmp_path):
     state.atomic_write_json(fav_path, ["old", "new"])
 
     moves.migrate_entry_state(
+        flags_path=tmp_path / "flags.json",
         meta_path=meta_path, favorites_path=fav_path, old_key="old", new_key="new"
     )
 
@@ -387,6 +391,7 @@ def test_end_to_end_move_then_migrate_state(roots, tmp_path):
     tracking.save_favorites(fav_path, {old_key})
 
     moves.migrate_entry_state(
+        flags_path=tmp_path / "flags.json",
         meta_path=meta_path, favorites_path=fav_path, old_key=old_key, new_key=new_key
     )
 

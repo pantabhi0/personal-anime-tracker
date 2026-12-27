@@ -121,9 +121,22 @@ of episodes watched. It is the progress source of truth — the app reads it
 when browsing and rewrites it when you mark episodes watched, set a count,
 or undo. Copy or move a show folder and its progress travels with it.
 
-Everything else (settings, favorites, history, finished log, AniList cache
+Everything else (settings, favorites, shows on hold, history, finished log, AniList cache
 and covers, pinned matches) lives in the OS app-data directory below —
 never inside your library roots, except for `N.txt`.
+
+## Watching, on hold, and missing episodes
+
+- **Watching** lists shows you have started that have an episode ready to
+  play, the most recently watched first. **Put on hold** on a show's page
+  takes it off that list and keeps its progress.
+- **Missing episodes:** a show with an unwatched gap (episodes 6 and 8, but no
+  7) says so on its card and page. It stays quiet when a file in the show
+  folder has no readable episode number. Subfolders are not checked, and
+  episodes deleted in the app do not count as missing. **Hide for this show**
+  turns the warning off.
+- **Sizes:** cards and pages show the size of the episodes on disk, and you can
+  sort by it.
 
 ## Deleting episodes
 
@@ -172,6 +185,9 @@ Open **Settings** in the app to change:
 
 - **Library folders** — add/remove roots (typed completed/ongoing, no overlaps).
 - **Player** — Auto-detect, a platform preset, or a custom executable path.
+- **Resume episodes where you stopped** — on by default, and only for mpv: it
+  starts mpv with `--save-position-on-quit`. Other players use their own
+  resume setting.
 - **File manager** — Auto-detect, a platform preset, or a custom executable path.
 - **Open browser on launch** — on/off (equivalent to `--no-browser`).
 - **Deleted episodes** — how much this app has in the trash, and **Empty…**.

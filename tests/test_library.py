@@ -510,3 +510,45 @@ def test_superscript_digit_in_names_does_not_crash(lib_root, make_files):
     make_files(lib_root, "Show²/Show 2².mkv", "Show²/Show 10.mkv", "Show²/²/Show 1.mkv", "²/ep01.mkv")
     entries = discover_entries(Root(path=str(lib_root), kind="completed"))
     assert sorted(e.name for e in entries) == ["Show²", "²"]
+
+
+# ---------------------------------------------------------------- missing episodes
+
+def _show(tmp_path, *names, watched=0, deleted=()):
+    root = Root(path=str(tmp_path), kind="ongoing")
+    def item(name, kind="file"):
+        group, _, label = name.rpartition("/")
+        return library.PlayableItem(
+            path=tmp_path / name, kind=kind, group=group or ".", label=label,
+            size=1, episode=library.episode_number(label),
+        )
+    return library.Entry(
+        path=tmp_path, root=root, name="Show", watched=watched,
+        items=[item(n) for n in names], deleted=[item(n) for n in deleted],
+    )
+
+
+@pytest.mark.parametrize("names,watched,total,missing", [
+    (["S - 01.mkv", "S - 02.mkv"], 0, 12, []),
+    (["S - 01.mkv", "S - 04.mkv"], 0, None, [2, 3]),
+    (["S - 01.mkv", "S - 04.mkv"], 2, None, [3]),  # watched gaps do not matter
+    (["S - 01.mkv", "S - 04.mkv"], 3, None, []),
+    (["S - 03.mkv", "S - 04.mkv"], 0, 12, [1, 2]),
+    (["S - 03.mkv", "S - 04.mkv"], 1, 12, [2]),
+    (["S - 13.mkv", "S - 15.mkv"], 0, 12, [14]),  # second season numbered on
+    (["S - 13.mkv", "S - 14.mkv"], 0, None, []),
+    (["S - 1100.mkv", "S - 1101.mkv"], 0, None, []),
+    (["S - 01.mkv", "S - 1080.mkv"], 0, None, []),  # not an episode number
+    (["S - 01.mkv", "Movie.mkv", "S - 04.mkv"], 0, None, []),
+    (["S - 01-02.mkv", "S - 03.mkv"], 0, None, []),
+    (["S01E01-E02.mkv", "S01E03E04.mkv", "S01E05.mkv"], 0, None, []),
+    (["S - 01.mkv", "S - 02.mkv", "OVA/S - 05.mkv"], 0, None, []),
+    ([], 0, 12, []),
+])
+def test_missing_episodes(tmp_path, names, watched, total, missing):
+    assert library.missing_episodes(_show(tmp_path, *names, watched=watched), total) == missing
+
+
+def test_episodes_deleted_by_the_app_are_not_missing(tmp_path):
+    show = _show(tmp_path, "S - 01.mkv", "S - 04.mkv", deleted=["S - 02.mkv"])
+    assert library.missing_episodes(show, None) == [3]

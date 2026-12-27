@@ -484,3 +484,36 @@ def toggle_favorite(path: Path, key: str) -> bool:
         favorites.add(key)
         save_favorites(path, favorites)
         return True
+
+
+# ---------------------------------------------------------------------------
+# Per-show flags
+# ---------------------------------------------------------------------------
+
+FLAGS = ("on_hold", "hide_missing")
+
+
+def load_flags(path: Path) -> dict[str, dict]:
+    """Flags that are on, as ``{entry key: {flag name: true}}``."""
+    data = state.read_json(Path(path), {})
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return {key: flags for key, flags in data.items() if isinstance(flags, dict)}
+
+
+def set_flag(path: Path, key: str, name: str, value: bool) -> None:
+    """Turn flag *name* of entry *key* on or off."""
+    with _LOCK:
+        try:
+            data = load_flags(path)
+        except (ValueError, RecursionError):
+            state.set_aside(path)
+            data = {}
+        flags = data.setdefault(str(key), {})
+        if value:
+            flags[name] = True
+        else:
+            flags.pop(name, None)
+        if not flags:
+            del data[str(key)]
+        state.atomic_write_json(Path(path), data)

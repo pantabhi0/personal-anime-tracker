@@ -20,6 +20,8 @@ from typing import Any
 #                  a set-valued file would also be tolerated as a list)
 META_KEY = "meta"
 FAVORITES_KEY = "favorites"
+#   "flags"     -> JSON object file mapping entry key -> {flag name: true}
+FLAGS_KEY = "flags"
 
 
 def read_json(path: Path, default: Any) -> Any:
@@ -97,8 +99,8 @@ def migrate_entry_key(paths: dict[str, Path], old_key: str, new_key: str) -> Non
 
     ``paths`` maps logical names to files; recognised keys:
 
-    - ``"meta"``: JSON object mapping entry key -> record. The
-      ``old_key`` entry is moved to ``new_key``.
+    - ``"meta"``, ``"flags"``: JSON object mapping entry key -> record.
+      The ``old_key`` entry is moved to ``new_key``.
     - ``"favorites"``: JSON list of entry keys. ``old_key`` is replaced
       by ``new_key`` (order preserved, no duplicates introduced).
 
@@ -116,12 +118,14 @@ def migrate_entry_key(paths: dict[str, Path], old_key: str, new_key: str) -> Non
     if old_key == new_key:
         return
 
-    meta_path = paths.get(META_KEY)
-    if meta_path is not None:
-        data = read_json(Path(meta_path), None)
+    for name in (META_KEY, FLAGS_KEY):
+        dict_path = paths.get(name)
+        if dict_path is None:
+            continue
+        data = read_json(Path(dict_path), None)
         if isinstance(data, dict) and old_key in data:
             data[new_key] = data.pop(old_key)
-            atomic_write_json(Path(meta_path), data)
+            atomic_write_json(Path(dict_path), data)
 
     fav_path = paths.get(FAVORITES_KEY)
     if fav_path is not None:

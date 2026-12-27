@@ -247,6 +247,7 @@ def register(app, services: TrackerServices) -> None:
                     moves.migrate_entry_state(
                         meta_path=services.meta_path,
                         favorites_path=services.favorites_path,
+                        flags_path=services.flags_path,
                         old_key=old_key,
                         new_key=new_key,
                     )

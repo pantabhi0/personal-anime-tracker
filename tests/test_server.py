@@ -1349,7 +1349,7 @@ def test_refresh_one_reports_failure_and_missing_match(library_client):
     assert "Could not reach AniList." in resp.get_json()["error"]
 
 
-@pytest.mark.parametrize("name", ["favorites.json", "meta.json"])
+@pytest.mark.parametrize("name", ["favorites.json", "meta.json", "flags.json"])
 def test_damaged_state_file_warns_but_serves_library(library_client, name):
     http, _fake, key = library_client
     assert http.get("/api/library").get_json()["warnings"] == []
@@ -1374,3 +1374,53 @@ def test_next_index_plays_the_next_unwatched_episode(library_client, launcher):
     http.post("/api/watched", json={"key": key, "count": 2})
     entry = http.get("/api/library").get_json()["entries"][0]
     assert entry["next_on_disk"] is None and entry["next_index"] is None
+
+
+def test_flags_set_clear_and_follow_a_move(library_client, tmp_path):
+    http, _fake, key = library_client
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["on_hold"] is False and entry["hide_missing"] is False
+    for name in ("on_hold", "hide_missing"):
+        assert http.post("/api/flag", json={"key": key, "name": name, "value": True}).status_code == 200
+    http.post("/api/flag", json={"key": key, "name": "hide_missing", "value": False})
+    other = tmp_path / "Ongoing"
+    other.mkdir()
+    http.post("/api/roots", json={"path": str(other), "kind": "ongoing"})
+    assert http.post("/api/move", json={"key": key, "dest_root": str(other)}).status_code == 200
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["key"] != key
+    assert entry["on_hold"] is True and entry["hide_missing"] is False
+
+
+@pytest.mark.parametrize("change", [{"name": "nope"}, {"name": ["on_hold"]}, {"value": "true"}, {"value": None}])
+def test_flag_rejects_bad_input(library_client, change):
+    http, _fake, key = library_client
+    body = {"key": key, "name": "on_hold", "value": True, **change}
+    assert http.post("/api/flag", json=body).status_code == 400
+
+
+def test_damaged_flags_file_is_set_aside(library_client):
+    http, _fake, key = library_client
+    path = _services(http).flags_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad", encoding="utf-8")
+    assert http.post("/api/flag", json={"key": key, "name": "on_hold", "value": True}).status_code == 200
+    assert http.get("/api/library").get_json()["entries"][0]["on_hold"] is True
+    assert path.with_name("flags.json.damaged").read_text(encoding="utf-8") == "{bad"
+
+
+def test_library_reports_size_and_missing(library_client, completed_root):
+    http, _fake, _key = library_client
+    (completed_root / "Show A" / EP1).write_bytes(b"x" * 1500)
+    (completed_root / "Show A" / "Show A - 04.mkv").write_bytes(b"x" * 500)
+    _services(http).invalidate()
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert entry["size"] == 2000
+    assert entry["missing"] == [3]
+
+
+def test_resume_setting_round_trips(library_client):
+    http, _fake, _key = library_client
+    assert http.get("/api/settings").get_json()["resume_playback"] is True
+    assert http.put("/api/settings", json={"resume_playback": False}).get_json()["resume_playback"] is False
+    assert http.put("/api/settings", json={"resume_playback": "no"}).status_code == 400

@@ -99,6 +99,7 @@
     if (bytes === null || bytes === undefined) return "";
     var n = Number(bytes);
     if (isNaN(n)) return "";
+    if (n >= 1099511627776) return (n / 1099511627776).toFixed(2) + " TB";
     if (n >= 1073741824) return (n / 1073741824).toFixed(1) + " GB";
     if (n >= 1048576) return (n / 1048576).toFixed(0) + " MB";
     if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
@@ -235,6 +236,8 @@
       parts.push(s.shows_touched_this_week + " show" + (s.shows_touched_this_week === 1 ? "" : "s") + " touched");
       parts.push("streak: " + s.streak_days + "d");
       parts.push(s.finished_this_year + " finished this year");
+      var size = state.entries.reduce(function (sum, e) { return sum + e.size; }, 0);
+      if (size) parts.push(fmtSize(size) + " on disk");
       $("#stats-line").textContent = parts.join(" · ");
     }).catch(function () { /* status line is non-critical */ });
   }
@@ -252,12 +255,18 @@
   }
 
   // ---------- counts / filtering / sorting ----------
+  // Started, with an episode ready to play, and not put on hold.
+  function isWatching(e) {
+    return e.watched > 0 && !!e.next_on_disk && !e.finished && !e.on_hold;
+  }
+
   function counts() {
-    var c = { all: state.entries.length, ongoing: 0, completed: 0, favorites: 0, finished: state.finished.length };
+    var c = { all: state.entries.length, watching: 0, ongoing: 0, completed: 0, favorites: 0, finished: state.finished.length };
     state.entries.forEach(function (e) {
       if (e.root_kind === "ongoing") c.ongoing += 1;
       else if (e.root_kind === "completed") c.completed += 1;
       if (e.favorite) c.favorites += 1;
+      if (isWatching(e)) c.watching += 1;
     });
     return c;
   }
@@ -271,6 +280,7 @@
 
   function filteredEntries() {
     var list = state.entries.filter(function (e) {
+      if (state.tab === "watching" && !isWatching(e)) return false;
       if (state.tab === "ongoing" && e.root_kind !== "ongoing") return false;
       if (state.tab === "completed" && e.root_kind !== "completed") return false;
       if (state.tab === "favorites" && !e.favorite) return false;
@@ -283,6 +293,7 @@
         return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
       },
       "score": function (a, b) { return (a.score || -1) - (b.score || -1); },
+      "size": function (a, b) { return a.size - b.size; },
       "year": function (a, b) { return (a.year || 0) - (b.year || 0); },
       "airing": function (a, b) {
         // Soonest next-aired first; entries with no upcoming airing
@@ -305,6 +316,9 @@
         return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
       },
     };
+    if (state.tab === "watching") { // always the most recent first
+      return list.sort(function (a, b) { return -comparators["last-watched"](a, b); });
+    }
     var cmp = comparators[state.sort] || comparators.title;
     list.sort(function (a, b) { return dir * cmp(a, b); });
     return list;
@@ -334,8 +348,22 @@
         parts.push("⬇ " + downloaded + "/" + released);
       }
     }
+    if (e.size) parts.push(fmtSize(e.size));
     return parts.join(" · ");
   }
+
+  // [3, 4, 5, 9] -> "episodes 3–5, 9 are missing"
+  function missingText(e) {
+    var ranges = [];
+    e.missing.forEach(function (n) {
+      var last = ranges[ranges.length - 1];
+      if (last && last[1] === n - 1) last[1] = n;
+      else ranges.push([n, n]);
+    });
+    var list = ranges.map(function (r) { return r[0] === r[1] ? String(r[0]) : r[0] + "–" + r[1]; }).join(", ");
+    return e.missing.length === 1 ? "Episode " + list + " is missing" : "Episodes " + list + " are missing";
+  }
+  function warnsMissing(e) { return e.missing.length > 0 && !e.hide_missing; }
 
   var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   function airingChip(e) {
@@ -360,6 +388,7 @@
   function renderLibrary() {
     var c = counts();
     $("#count-all").textContent = "(" + c.all + ")";
+    $("#count-watching").textContent = "(" + c.watching + ")";
     $("#count-ongoing").textContent = "(" + c.ongoing + ")";
     $("#count-completed").textContent = "(" + c.completed + ")";
     $("#count-favorites").textContent = "(" + c.favorites + ")";
@@ -369,6 +398,10 @@
     });
     var favBtn = $("#fav-btn");
     if (favBtn && state.detail) favBtn.textContent = state.detail.favorite ? "♥ Favorited" : "♡ Favorite";
+
+    // Watching has its own fixed order, and Finished is not sorted.
+    var fixedOrder = state.tab === "watching" || state.tab === "finished";
+    $("#sort-label").hidden = $("#sort-dir-btn").hidden = fixedOrder;
 
     var grid = $("#grid");
     var finishedList = $("#finished-list");
@@ -391,7 +424,8 @@
       var cover = e.cover
         ? '<img src="' + esc(e.cover) + '" alt="" loading="lazy">'
         : '<div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div>";
-      var stamp = e.finished ? '<span class="finished-stamp">FINISHED</span>' : "";
+      var stamp = e.finished ? '<span class="finished-stamp">FINISHED</span>'
+        : e.on_hold ? '<span class="finished-stamp hold-stamp">ON HOLD</span>' : "";
       var favBtn =
         '<button type="button" class="card-fav' + (e.favorite ? " is-fav" : "") +
         '" data-key="' + esc(e.key) + '" tabindex="-1" aria-pressed="' + (e.favorite ? "true" : "false") +
@@ -409,6 +443,7 @@
         '<div class="card-meta">' + esc(metaLine(e)) + "</div>" +
         '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
         next +
+        (warnsMissing(e) ? '<div class="card-missing">⚠ ' + esc(missingText(e)) + "</div>" : "") +
         "</div>";
     }).join("");
 
@@ -416,7 +451,9 @@
     if (!list.length) {
       empty.textContent = state.query
         ? "No shows match that search."
-        : "No shows here yet. Add a library root in Settings.";
+        : state.tab === "watching"
+          ? "Nothing in progress. Shows you have started appear here while they have an episode ready to play."
+          : "No shows here yet. Add a library root in Settings.";
     }
     grid.querySelectorAll(".card").forEach(function (card) {
       card.addEventListener("click", function () {
@@ -559,6 +596,7 @@
     if (show.total !== null && show.total !== undefined) chips.push('<span class="chip">' + esc(show.total) + " episodes</span>");
     (show.genres || []).forEach(function (g) { chips.push('<span class="chip">' + esc(g) + "</span>"); });
     if (show.finished) chips.push('<span class="chip ok">finished' + (show.finished_at ? " · " + esc(fmtDate(show.finished_at)) : "") + "</span>");
+    if (show.on_hold) chips.push('<span class="chip">on hold</span>');
     if (show.rewatches) chips.push('<span class="chip">rewatches: ' + esc(show.rewatches) + "</span>");
 
     var altTitles = [show.title_romaji, show.title_english, show.title_native]
@@ -625,10 +663,17 @@
           synopsis +
           '<div class="muted mono">' + esc(progressOf(show).watched) + "/" +
             esc(p.total === null || p.total === undefined ? "?" : p.total) +
-            " watched · " + esc(show.available) + " on disk</div>" +
+            " watched · " + esc(show.available) + " on disk" +
+            (show.size ? " · " + esc(fmtSize(show.size)) : "") + "</div>" +
           '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
         "</div>" +
       "</div>" +
+      (show.missing.length
+        ? '<p class="missing-note' + (show.hide_missing ? " muted" : "") + '">' +
+            (show.hide_missing ? "Missing-episode warning hidden for this show. " : "⚠ " + esc(missingText(show)) + ". ") +
+            '<button type="button" id="missing-btn">' +
+            (show.hide_missing ? "Show again" : "Hide for this show") + "</button></p>"
+        : "") +
       '<div class="band" aria-label="Watch controls">' +
         '<span class="band-label">WATCHED</span>' +
         '<button type="button" id="watch-minus"' + prevDisabled + ">−</button>" +
@@ -646,6 +691,7 @@
       "</div>" +
       '<div class="detail-actions">' +
         '<button type="button" id="fav-btn">' + (show.favorite ? "♥ Favorited" : "♡ Favorite") + "</button>" +
+        '<button type="button" id="hold-btn">' + (show.on_hold ? "Take off hold" : "Put on hold") + "</button>" +
         '<button type="button" id="open-folder-btn">Open folder</button>' +
         '<button type="button" id="move-btn">Move…</button>' +
         '<button type="button" id="pin-btn">' + (show.title_romaji || show.total ? "Re-pin AniList…" : "Pin to AniList…") + "</button>" +
@@ -713,6 +759,12 @@
       .catch(toastError);
   }
 
+  function setFlag(key, name, value, message) {
+    return api("/api/flag", { method: "POST", body: { key: key, name: name, value: value } })
+      .then(function () { return afterDetailMutation(message); })
+      .catch(toastError);
+  }
+
   function playItem(key, index) {
     return api("/api/play", { method: "POST", body: { key: key, item_index: index } })
       .then(function () { toast("Playing…"); }).catch(toastError);
@@ -776,6 +828,15 @@
     };
 
     $("#fav-btn").onclick = function () { toggleFavorite(show.key); };
+    $("#hold-btn").onclick = function () {
+      setFlag(show.key, "on_hold", !show.on_hold,
+        show.on_hold ? "No longer on hold." : "Put on hold. Your progress is kept.");
+    };
+    var missingBtn = $("#missing-btn");
+    if (missingBtn) missingBtn.onclick = function () {
+      setFlag(show.key, "hide_missing", !show.hide_missing,
+        show.hide_missing ? "Warning shown again." : "Warning hidden for this show.");
+    };
     $("#open-folder-btn").onclick = function () {
       api("/api/open-folder", { method: "POST", body: { key: show.key } })
         .then(function () { toast("Folder opened."); }).catch(toastError);
@@ -1343,6 +1404,8 @@
           '<select id="set-player">' + presetOptions(PLAYER_PRESETS, s.player_preset) + "</select>" +
           '<div class="custom-path-row" id="set-player-custom-row">' +
           '<input type="text" id="set-player-path" placeholder="Path to player executable" value="' + esc(s.player_custom_path || "") + '"></div></div>' +
+          '<div class="field check-row"><input type="checkbox" id="set-resume"' + (s.resume_playback ? " checked" : "") + '>' +
+          '<label for="set-resume">Resume episodes where you stopped (mpv only)</label></div>' +
           '<div class="field"><label for="set-fm">File manager</label>' +
           '<select id="set-fm">' + presetOptions(FILE_MANAGER_PRESETS, s.file_manager_preset) + "</select>" +
           '<div class="custom-path-row" id="set-fm-custom-row">' +
@@ -1391,6 +1454,7 @@
           file_manager_preset: $("#set-fm").value,
           file_manager_custom_path: $("#set-fm").value === "custom" ? ($("#set-fm-path").value.trim() || null) : null,
           open_browser: $("#set-open-browser").checked,
+          resume_playback: $("#set-resume").checked,
           name_mode: $("#set-name-mode").value,
         };
         api("/api/settings", { method: "PUT", body: payload })
