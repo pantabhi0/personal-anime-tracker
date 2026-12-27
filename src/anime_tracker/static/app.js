@@ -349,7 +349,28 @@
       }
     }
     if (e.size) parts.push(fmtSize(e.size));
+    if (timeLeft(e)) parts.push(timeLeft(e));
     return parts.join(" · ");
+  }
+
+  function timeLeft(e) {
+    if (!e.minutes_left || e.finished) return "";
+    var hours = Math.round(e.minutes_left / 60);
+    return e.minutes_left < 60 ? "about " + e.minutes_left + " min left"
+      : "about " + hours + (hours === 1 ? " hour left" : " hours left");
+  }
+
+  function relatedHtml(show) {
+    if (!show.related.length) return "";
+    return '<ul class="related" aria-label="Prequels and sequels">' + show.related.map(function (r) {
+      var kind = r.type === "SEQUEL" ? "Sequel" : "Prequel";
+      if (r.format && r.format !== "TV") {
+        kind += " (" + (r.format === "OVA" || r.format === "ONA" ? r.format : String(r.format).replace(/_/g, " ").toLowerCase()) + ")";
+      }
+      return '<li><span class="muted">' + esc(kind) + ":</span> " + (r.key
+        ? '<button type="button" class="related-open" data-key="' + esc(r.key) + '">' + esc(r.title) + "</button>"
+        : esc(r.title) + ' <span class="muted">— not in your library</span>') + "</li>";
+    }).join("") + "</ul>";
   }
 
   // [3, 4, 5, 9] -> "episodes 3–5, 9 are missing"
@@ -664,8 +685,10 @@
           '<div class="muted mono">' + esc(progressOf(show).watched) + "/" +
             esc(p.total === null || p.total === undefined ? "?" : p.total) +
             " watched · " + esc(show.available) + " on disk" +
-            (show.size ? " · " + esc(fmtSize(show.size)) : "") + "</div>" +
+            (show.size ? " · " + esc(fmtSize(show.size)) : "") +
+            (timeLeft(show) ? " · " + esc(timeLeft(show)) : "") + "</div>" +
           '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
+          relatedHtml(show) +
         "</div>" +
       "</div>" +
       (show.missing.length
@@ -827,6 +850,9 @@
         .catch(toastError);
     };
 
+    document.querySelectorAll(".related-open").forEach(function (btn) {
+      btn.onclick = function () { openDetail(btn.getAttribute("data-key")); };
+    });
     $("#fav-btn").onclick = function () { toggleFavorite(show.key); };
     $("#hold-btn").onclick = function () {
       setFlag(show.key, "on_hold", !show.on_hold,

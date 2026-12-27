@@ -272,6 +272,7 @@ main { padding: 0 20px 32px; }
 }
 .hold-stamp { border-color: var(--muted); color: var(--muted); }
 .card-missing { color: var(--muted); font-size: 12px; margin-top: 6px; }
+.related { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; }
 .missing-note { margin: 16px 0 0; }
 .airing-chip {
   position: absolute; top: 8px; left: 8px;

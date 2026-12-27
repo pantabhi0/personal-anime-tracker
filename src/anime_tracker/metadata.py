@@ -1,7 +1,7 @@
 """AniList metadata: client, cache/pins store, covers, matching, sync.
 
 AniList is the only metadata provider in v1. The client is throttled
-(>= 0.8s between calls by default) and never raises: any transport,
+(>= 2s between calls by default) and never raises: any transport,
 HTTP, or GraphQL error returns ``None``/``{}``/``[]`` and sets
 ``last_error``. A failed fetch therefore cannot overwrite a valid
 cached record — ``MetaStore`` records are only replaced on success.
@@ -67,6 +67,8 @@ _RATE_LIMIT_WAIT = 60.0  # seconds, when AniList does not say how long
 _MAX_RATE_LIMIT_WAIT = 90.0
 _GIVE_UP_AFTER = 3  # entries in a row that could not reach AniList
 
+_RELATION_TYPES = ("PREQUEL", "SEQUEL")
+
 _BULK_PAGE_SIZE = 50
 _SEARCH_PER_PAGE = 10
 
@@ -84,6 +86,13 @@ _MEDIA_FIELDS = """
       coverImage { extraLarge large }
       format
       nextAiringEpisode { episode airingAt }
+      duration
+      relations {
+        edges {
+          relationType(version: 2)
+          node { id type format title { romaji english } }
+        }
+      }
 """
 
 BY_ID_QUERY = f"query ($id: Int) {{ Media(id: $id, type: ANIME) {{{_MEDIA_FIELDS}}} }}"
@@ -170,6 +179,8 @@ class AniListEntry:
     description: str | None = None
     cover_url: str | None = None
     format: str | None = None
+    duration: int | None = None  # minutes per episode
+    relations: list[dict] = field(default_factory=list)  # prequels and sequels
 
     def to_dict(self) -> dict:
         return {
@@ -188,6 +199,8 @@ class AniListEntry:
             "description": self.description,
             "cover_url": self.cover_url,
             "format": self.format,
+            "duration": self.duration,
+            "relations": [dict(r) for r in self.relations],
         }
 
     @classmethod
@@ -213,7 +226,43 @@ class AniListEntry:
             description=data.get("description"),
             cover_url=data.get("cover_url"),
             format=data.get("format"),
+            duration=_safe_int(data.get("duration")),
+            relations=_safe_relations(data.get("relations")),
         )
+
+
+def _safe_relations(value) -> list[dict]:
+    if not isinstance(value, list):
+        return []
+    return [
+        r for r in value
+        if isinstance(r, dict)
+        and r.get("type") in _RELATION_TYPES
+        and _safe_int(r.get("anilist_id")) is not None
+    ]
+
+
+def _relations_from_media(media: dict) -> list[dict]:
+    """Prequels, then sequels. Spin-offs, summaries and manga are left out."""
+    edges = _as_dict(media.get("relations")).get("edges")
+    out = []
+    for edge in edges if isinstance(edges, list) else []:
+        node = _as_dict(_as_dict(edge).get("node"))
+        anilist_id = _safe_int(node.get("id"))
+        kind = _as_dict(edge).get("relationType")
+        if node.get("type") != "ANIME" or anilist_id is None or kind not in _RELATION_TYPES:
+            continue
+        title = _as_dict(node.get("title"))
+        out.append(
+            {
+                "type": kind,
+                "anilist_id": anilist_id,
+                "title_romaji": title.get("romaji"),
+                "title_english": title.get("english"),
+                "format": node.get("format"),
+            }
+        )
+    return sorted(out, key=lambda r: _RELATION_TYPES.index(r["type"]))
 
 
 def _entry_from_media(media) -> AniListEntry | None:
@@ -245,6 +294,8 @@ def _entry_from_media(media) -> AniListEntry | None:
         description=media.get("description"),
         cover_url=cover.get("extraLarge") or cover.get("large"),
         format=media.get("format"),
+        duration=_safe_int(media.get("duration")),
+        relations=_relations_from_media(media),
     )
 
 
@@ -282,7 +333,7 @@ class AniListClient:
 
     def __init__(
         self,
-        min_interval: float = 0.8,
+        min_interval: float = 2.0,  # AniList allows 30 requests a minute
         transport: Callable[[str, dict, float], dict] | None = None,
         *,
         clock: Callable[[], float] | None = None,
@@ -655,6 +706,8 @@ class MetaStore:
         meta = AniListEntry.from_dict(record.get("meta"))
         if meta is None:
             return False
+        if "relations" not in record["meta"]:
+            return False  # saved before relations and duration were fetched
         if not meta.genres or not meta.cover_url:
             return False
         if cover_path(self.covers_dir, meta.anilist_id) is None:
