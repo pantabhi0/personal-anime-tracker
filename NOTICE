@@ -4,27 +4,19 @@ Personal Anime Tracker
 The Personal Anime Tracker application code is licensed under the MIT
 License (see LICENSE).
 
-This project bundles the following fonts in ``src/anime_tracker/static/fonts/``.
-Each font is distributed under the SIL Open Font License 1.1 (OFL 1.1); the
-full OFL 1.1 text follows below and applies to all three bundled font families.
+This project bundles the following font in ``src/anime_tracker/static/fonts/``.
+It is distributed under the SIL Open Font License 1.1 (OFL 1.1); the
+full OFL 1.1 text follows below and applies to it.
 
-Bundled fonts
--------------
+Bundled font
+------------
 
-- IBM Plex Sans
-  Copyright (c) 2017 IBM Corp. with Reserved Font Name "Plex"
+- Schibsted Grotesk
+  Copyright 2023 The Schibsted-Grotesk Project Authors
+  (https://github.com/schibsted/schibsted-grotesk)
   (under the SIL Open Font License 1.1)
 
-- JetBrains Mono
-  Copyright (c) 2020 JetBrains s.r.o.
-  (under the SIL Open Font License 1.1)
-
-- Zen Kaku Gothic New
-  Copyright (c) 2022 The Zen Kaku Gothic Project Authors
-  (https://github.com/googlefonts/zen-kakugothic)
-  (under the SIL Open Font License 1.1)
-
-The OFL 1.1 requires that the license text below accompany the fonts. This
+The OFL 1.1 requires that the license text below accompany the font. This
 NOTICE file satisfies that requirement for the bundled copies.
 
 -------------------------------------------------------------------------------

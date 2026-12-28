@@ -5,41 +5,43 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Anime Tracker</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <script>
+    // Before the styles load, so the page never flashes the wrong theme.
+    // Storage can be blocked by the browser; the system theme is used then.
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("theme"); } catch (e) { /* see above */ }
+      var system = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      document.documentElement.dataset.theme = saved === "light" || saved === "dark" ? saved : system;
+    })();
+  </script>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header id="topbar">
-    <div class="brand"><img class="brand-icon" src="/static/favicon.svg" alt="" width="22" height="22">Anime&nbsp;Tracker</div>
-    <input id="search" type="search" placeholder="Search titles…  ( / )" autocomplete="off" aria-label="Search titles">
+    <div class="brand"><img src="/static/favicon.svg" alt="" width="26" height="26">Anime Tracker</div>
+    <nav id="tabs" aria-label="Library filters">
+      <button type="button" data-tab="all" class="active">All</button>
+      <button type="button" data-tab="watching">Watching</button>
+      <button type="button" data-tab="ongoing">Ongoing</button>
+      <button type="button" data-tab="completed">Completed</button>
+      <button type="button" data-tab="favorites">Favorites</button>
+      <button type="button" data-tab="finished">Finished</button>
+    </nav>
     <div class="top-actions">
-      <button id="name-mode-btn" type="button" title="Cycle display-name mode">Titles: folder</button>
-      <button id="refresh-btn" type="button" title="Refresh metadata for the whole library">Refresh meta</button>
-      <button id="livechart-btn" type="button" title="Open the LiveChart schedule">LiveChart</button>
-      <button id="settings-btn" type="button">Settings</button>
+      <input id="search" type="search" placeholder="Search titles" title="Press / to search" autocomplete="off" aria-label="Search titles">
+      <button id="theme-btn" type="button" class="icon-btn"></button>
+      <details class="menu">
+        <summary class="icon-btn" aria-label="More" title="More"></summary>
+        <div class="menu-items">
+          <button id="refresh-btn" type="button">Refresh all show details</button>
+          <button id="name-mode-btn" type="button" title="Switch between folder, English and romaji titles">Titles: folder</button>
+          <button id="livechart-btn" type="button">Airing schedule on LiveChart</button>
+        </div>
+      </details>
+      <button id="settings-btn" type="button" class="icon-btn" aria-label="Settings" title="Settings"></button>
     </div>
   </header>
-
-  <nav id="tabs" aria-label="Library filters">
-    <button type="button" data-tab="all" class="active">All <span class="count" id="count-all"></span></button>
-    <button type="button" data-tab="watching">Watching <span class="count" id="count-watching"></span></button>
-    <button type="button" data-tab="ongoing">Ongoing <span class="count" id="count-ongoing"></span></button>
-    <button type="button" data-tab="completed">Completed <span class="count" id="count-completed"></span></button>
-    <button type="button" data-tab="favorites">Favorites <span class="count" id="count-favorites"></span></button>
-    <button type="button" data-tab="finished">Finished <span class="count" id="count-finished"></span></button>
-    <span class="tab-spacer"></span>
-    <label class="sort-label" id="sort-label">Sort
-      <select id="sort-select" aria-label="Sort library">
-        <option value="title">Title</option>
-        <option value="score">Score</option>
-        <option value="year">Year</option>
-        <option value="airing">Airing</option>
-        <option value="last-watched">Last watched</option>
-        <option value="most-behind">Most behind</option>
-        <option value="size">Size</option>
-      </select>
-    </label>
-    <button id="sort-dir-btn" type="button" title="Toggle sort direction">Asc</button>
-  </nav>
 
   <main>
     <!-- First-run setup wizard (shown when no roots are registered) -->
@@ -62,14 +64,30 @@
 
     <!-- Library grid / finished list -->
     <section id="library">
-      <div id="grid" class="grid" role="listbox" aria-label="Shows"></div>
+      <div id="lead"></div>
+      <div id="library-head" class="library-head">
+        <h2 id="library-title"></h2>
+        <label class="sort-label">Sort by
+          <select id="sort-select" aria-label="Sort library">
+            <option value="title">Title</option>
+            <option value="score">Score</option>
+            <option value="year">Year</option>
+            <option value="airing">Airing</option>
+            <option value="last-watched">Last watched</option>
+            <option value="most-behind">Most behind</option>
+            <option value="size">Size</option>
+          </select>
+        </label>
+        <button id="sort-dir-btn" type="button" class="quiet" title="Reverse the order"></button>
+      </div>
+      <div id="grid"></div>
       <div id="finished-list" hidden></div>
       <p id="library-empty" class="empty-note" hidden></p>
     </section>
 
     <!-- Detail view -->
     <section id="detail" hidden>
-      <button id="detail-back" type="button" class="back-btn">&larr; Library</button>
+      <button id="detail-back" type="button" class="back-btn">Library</button>
       <div id="detail-body"></div>
     </section>
   </main>
@@ -79,7 +97,7 @@
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
       <div class="dialog-head">
         <h2 id="settings-title">Settings</h2>
-        <button type="button" class="close-btn" data-close>&times;</button>
+        <button type="button" class="close-btn" data-close aria-label="Close">&times;</button>
       </div>
       <div id="settings-body" class="dialog-body"></div>
     </div>
@@ -101,7 +119,7 @@
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="move-title">
       <div class="dialog-head">
         <h2 id="move-title">Move entry</h2>
-        <button type="button" class="close-btn" data-close>&times;</button>
+        <button type="button" class="close-btn" data-close aria-label="Close">&times;</button>
       </div>
       <div id="move-body" class="dialog-body"></div>
     </div>
@@ -112,7 +130,7 @@
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pin-title">
       <div class="dialog-head">
         <h2 id="pin-title">Pin to AniList entry</h2>
-        <button type="button" class="close-btn" data-close>&times;</button>
+        <button type="button" class="close-btn" data-close aria-label="Close">&times;</button>
       </div>
       <div id="pin-body" class="dialog-body"></div>
     </div>
@@ -123,7 +141,7 @@
     <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="finish-add-title">
       <div class="dialog-head">
         <h2 id="finish-add-title">Add finished show by AniList URL</h2>
-        <button type="button" class="close-btn" data-close>&times;</button>
+        <button type="button" class="close-btn" data-close aria-label="Close">&times;</button>
       </div>
       <div id="finish-add-body" class="dialog-body"></div>
     </div>
@@ -141,10 +159,8 @@
     </div>
   </div>
 
-  <footer id="statusbar">
-    <span id="stats-line" class="stats-line"></span>
-    <span id="toast" class="toast" role="status"></span>
-  </footer>
+  <footer id="stats-line"></footer>
+  <div id="toast" class="toast" role="status"></div>
 
   <script src="/static/app.js"></script>
 </body>

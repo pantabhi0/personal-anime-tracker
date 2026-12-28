@@ -368,6 +368,7 @@ def entry_view(services: TrackerServices, entry, view_state: ViewState | None = 
         "missing": library_mod.missing_episodes(entry, total),
         "hide_missing": bool(flags.get("hide_missing")),
         "on_hold": bool(flags.get("on_hold")),
+        "numbers": numbers,  # episode number of each item, by item index
         "next_on_disk": next_number,
         "next_index": numbers.index(next_number) if next_number is not None else None,
         "cover": cover,
