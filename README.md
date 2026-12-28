@@ -187,7 +187,8 @@ AniList fetch (internet) to gain a cover, total, and synopsis.
 While the app is open in your browser, it refreshes new folders and
 out-of-date details by itself: airing shows after 6 hours, the rest after
 30 days. A show that could not be refreshed or matched is tried again after
-an hour. **Refresh meta** and a show's **Refresh metadata** do it right away.
+an hour. **Refresh all show details** (the ••• menu in the header) and a show's
+**More → Refresh details** do it right away.
 AniList limits how fast it can be asked, so a large new library takes a few
 minutes.
 
@@ -217,7 +218,9 @@ Settings details that matter:
     `$XDG_CONFIG_HOME` / `$XDG_DATA_HOME` if set).
   - Power users can override both with `ANIME_TRACKER_CONFIG_DIR` and
     `ANIME_TRACKER_DATA_DIR`.
-- **Displays & name mode** cycle from the header button as well as Settings.
+- **Display names** can also be switched from the ••• menu in the header.
+- **Light and dark mode** follow your system until you use the sun/moon button
+  in the header. The browser remembers your choice.
 
 ## Keyboard shortcuts
 
@@ -255,6 +258,6 @@ The main post-v1 idea is a metadata-provider fallback. It is not v1 scope.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Bundled fonts (IBM Plex Sans, JetBrains Mono,
-Zen Kaku Gothic New) are under the SIL Open Font License 1.1; attributions
-and the full license text are in [NOTICE](NOTICE).
+MIT — see [LICENSE](LICENSE). The bundled font (Schibsted Grotesk) is
+under the SIL Open Font License 1.1; its attribution and the full license text
+are in [NOTICE](NOTICE).

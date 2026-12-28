@@ -110,9 +110,32 @@
     var n = Number(score);
     return isNaN(n) ? "" : n.toFixed(1);
   }
+  function episodes(n) { return n + " episode" + (n === 1 ? "" : "s"); }
+  function shows(n) { return n + " show" + (n === 1 ? "" : "s"); }
   function initialOf(title) {
     var t = String(title || "?").trim();
     return t ? t.charAt(0).toUpperCase() : "?";
+  }
+
+  // ---------- icons ----------
+  var ICONS = {
+    play: '<path d="M7 4.5v15l12-7.5z" fill="currentColor" stroke="none"/>',
+    heart: '<path d="M12 20S4 15 4 9.2A4.2 4.2 0 0 1 12 7a4.2 4.2 0 0 1 8 2.2C20 15 12 20 12 20z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3 7 7M17 17l1.7 1.7M18.7 5.3 17 7M7 17l-1.7 1.7"/>',
+    moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/>',
+    settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+    back: '<path d="M14.5 5 8 12l6.5 7"/>',
+    minus: '<path d="M6 12h12"/>',
+    plus: '<path d="M6 12h12M12 6v12"/>',
+    more: '<circle cx="6" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18" cy="12" r="1.2"/>',
+    folder: '<path d="M3.5 6.5h6l2 2.5h9v9.5h-17z"/>',
+    check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+    undo: '<path d="M8.5 5 4 9.5 8.5 14M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/>',
+    trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/>',
+  };
+  function icon(name) {
+    return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"' +
+      ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[name] + "</svg>";
   }
 
   // ---------- remembered sort ----------
@@ -151,6 +174,8 @@
     version: null,
     setupRoots: [], // roots added during the setup wizard
     pickerContext: null, // {onAdd(root), container} while a picker is mounted
+    libraryScroll: 0, // where the library was when a show was opened
+    episodePage: null, // chosen page of 100 episode blocks; null = the current one
   };
 
   var NAME_MODES = ["folder", "english", "romaji"];
@@ -178,6 +203,33 @@
     ["custom", "Custom…"],
   ];
 
+  // ---------- motion ----------
+  // Changes the page inside a browser view transition, which fades between
+  // the two states and moves anything named in both. `from` and `to()` are
+  // the same cover before and after, so it travels between them. Without
+  // support, or with reduced motion, the change is simply made.
+  var reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  var movingCover = null;
+  function markCover(el) {
+    if (movingCover) movingCover.style.viewTransitionName = "";
+    var box = el && el.getBoundingClientRect();
+    movingCover = box && box.bottom > 0 && box.top < innerHeight ? el : null; // on screen only
+    if (movingCover) movingCover.style.viewTransitionName = "cover";
+  }
+  function transition(update, from, to) {
+    if (!document.startViewTransition || reducedMotion.matches) { update(); return; }
+    markCover(from);
+    document.startViewTransition(function () {
+      update();
+      markCover(to && to());
+    }).ready.catch(function () { /* skipped by a newer one; the change is still made */ });
+  }
+  function heroCover() { return $("#detail .cover-plate"); }
+  function cardCover(key) {
+    var card = visibleCards().find(function (c) { return c.getAttribute("data-key") === key; });
+    return card && $(".cover-plate, .stage-art, .cont-art, .row-art", card);
+  }
+
   // ---------- view switching ----------
   var libraryEl = $("#library");
   var detailEl = $("#detail");
@@ -187,8 +239,7 @@
     libraryEl.hidden = which !== "library";
     detailEl.hidden = which !== "detail";
     setupEl.hidden = which !== "setup";
-    $("#tabs").style.visibility = which === "setup" ? "hidden" : "";
-    $("#search").disabled = which === "setup";
+    $("#tabs").hidden = $("#search").hidden = which === "setup";
   }
 
   // ---------- data loading ----------
@@ -231,14 +282,10 @@
 
   function loadStats() {
     return api("/api/stats").then(function (s) {
-      var parts = [];
-      parts.push(s.episodes_this_week + " episode" + (s.episodes_this_week === 1 ? "" : "s") + " this week");
-      parts.push(s.shows_touched_this_week + " show" + (s.shows_touched_this_week === 1 ? "" : "s") + " touched");
-      parts.push("streak: " + s.streak_days + "d");
-      parts.push(s.finished_this_year + " finished this year");
       var size = state.entries.reduce(function (sum, e) { return sum + e.size; }, 0);
-      if (size) parts.push(fmtSize(size) + " on disk");
-      $("#stats-line").textContent = parts.join(" · ");
+      $("#stats-line").textContent = "This week: " + episodes(s.episodes_this_week) + " across " +
+        shows(s.shows_touched_this_week) + ", " + s.streak_days + "-day streak. This year: " +
+        shows(s.finished_this_year) + " finished." + (size ? " " + fmtSize(size) + " on disk." : "");
     }).catch(function () { /* status line is non-critical */ });
   }
 
@@ -260,22 +307,18 @@
     return e.watched > 0 && !!e.next_on_disk && !e.finished && !e.on_hold;
   }
 
-  function counts() {
-    var c = { all: state.entries.length, watching: 0, ongoing: 0, completed: 0, favorites: 0, finished: state.finished.length };
-    state.entries.forEach(function (e) {
-      if (e.root_kind === "ongoing") c.ongoing += 1;
-      else if (e.root_kind === "completed") c.completed += 1;
-      if (e.favorite) c.favorites += 1;
-      if (isWatching(e)) c.watching += 1;
-    });
-    return c;
-  }
-
   function matchesQuery(e) {
     if (!state.query) return true;
     var hay = [e.name, e.title, e.title_romaji, e.title_english, e.title_native]
       .filter(Boolean).join(" ").toLowerCase();
     return hay.indexOf(state.query.toLowerCase()) !== -1;
+  }
+
+  function byLastWatched(a, b) { // most recent first
+    var la = state.lastWatchedByName[a.name] || 0;
+    var lb = state.lastWatchedByName[b.name] || 0;
+    if (la !== lb) return lb - la;
+    return String(b.title || b.name).toLowerCase().localeCompare(String(a.title || a.name).toLowerCase());
   }
 
   function filteredEntries() {
@@ -303,12 +346,7 @@
         if (na !== nb) return na - nb;
         return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
       },
-      "last-watched": function (a, b) {
-        var la = state.lastWatchedByName[a.name] || 0;
-        var lb = state.lastWatchedByName[b.name] || 0;
-        if (la !== lb) return la - lb;
-        return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
-      },
+      "last-watched": function (a, b) { return -byLastWatched(a, b); },
       "most-behind": function (a, b) {
         var ba = Math.max(0, (totalOf(a) || 0) - a.watched);
         var bb = Math.max(0, (totalOf(b) || 0) - b.watched);
@@ -316,48 +354,125 @@
         return String(a.title || a.name).toLowerCase().localeCompare(String(b.title || b.name).toLowerCase());
       },
     };
-    if (state.tab === "watching") { // always the most recent first
-      return list.sort(function (a, b) { return -comparators["last-watched"](a, b); });
-    }
+    if (state.tab === "watching") return list.sort(byLastWatched);
     var cmp = comparators[state.sort] || comparators.title;
     list.sort(function (a, b) { return dir * cmp(a, b); });
     return list;
   }
 
-  // ---------- library rendering ----------
-  function progressOf(e) {
-    var total = e.total !== null && e.total !== undefined ? e.total : e.known;
-    return { watched: e.watched, total: total };
+  // ---------- cover colors ----------
+  // Each show is tinted with the strongest color of its cover, worked out
+  // once per cover. Storage can be blocked; it is then worked out each visit.
+  var coverColors = {};
+  try { coverColors = JSON.parse(localStorage.getItem("coverColors")) || {}; } catch (e) { /* see above */ }
+
+  function strongestColor(img) {
+    var canvas = document.createElement("canvas");
+    var w = canvas.width = 24, h = canvas.height = 36;
+    var ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, w, h);
+    var px = ctx.getImageData(0, 0, w, h).data;
+    var bins = {}; // 30 degrees of hue -> [weight, r, g, b]
+    for (var i = 0; i < px.length; i += 4) {
+      var r = px[i], g = px[i + 1], b = px[i + 2];
+      var max = Math.max(r, g, b), spread = max - Math.min(r, g, b);
+      if (!spread) continue;
+      var hue = max === r ? ((g - b) / spread + 6) % 6 : max === g ? (b - r) / spread + 2 : (r - g) / spread + 4;
+      var bin = bins[Math.floor(hue * 2)] || (bins[Math.floor(hue * 2)] = [0, 0, 0, 0]);
+      bin[0] += spread; bin[1] += r * spread; bin[2] += g * spread; bin[3] += b * spread;
+    }
+    var best = Object.keys(bins).map(function (k) { return bins[k]; })
+      .sort(function (a, b) { return b[0] - a[0]; })[0];
+    return best ? "rgb(" + best.slice(1).map(function (v) { return Math.round(v / best[0]); }).join(" ") + ")" : "#808080";
   }
 
-  function metaLine(e) {
-    var parts = [];
-    if (e.year) parts.push(String(e.year));
-    if (e.score !== null && e.score !== undefined) parts.push("★ " + fmtScore(e.score));
-    if (e.status) parts.push(String(e.status).toLowerCase());
-    if (e.root_kind) parts.push(e.root_kind);
-    var p = progressOf(e);
-    parts.push(p.watched + "/" + (p.total === null || p.total === undefined ? "?" : p.total));
-    if (e.status === "RELEASING" && e.next_episode) {
-      var released = e.next_episode - 1;
-      if (released >= 1) {
-        var downloaded =
-          e.latest_downloaded === null || e.latest_downloaded === undefined
-            ? e.known
-            : e.latest_downloaded;
-        parts.push("⬇ " + downloaded + "/" + released);
-      }
+  // "load" does not bubble, so listen while it travels down.
+  document.addEventListener("load", function (ev) {
+    var cover = ev.target.getAttribute && ev.target.getAttribute("data-cover");
+    if (!cover || coverColors[cover]) return;
+    try { coverColors[cover] = strongestColor(ev.target); } catch (e) { return; }
+    document.querySelectorAll(".tinted img[data-cover]").forEach(function (img) {
+      if (img.getAttribute("data-cover") === cover) img.closest(".tinted").style.setProperty("--c", coverColors[cover]);
+    });
+    try { localStorage.setItem("coverColors", JSON.stringify(coverColors)); } catch (e) { /* see above */ }
+  }, true);
+
+  function tint(e) {
+    return coverColors[e.cover] ? ' style="--c:' + esc(coverColors[e.cover]) + '"' : "";
+  }
+
+  function coverHtml(e, eager) {
+    return e.cover
+      ? '<img src="' + esc(e.cover) + '" data-cover="' + esc(e.cover) + '" alt=""' + (eager ? "" : ' loading="lazy"') + ">"
+      : '<div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div>";
+  }
+
+  // ---------- library rendering ----------
+  // The latest aired episode of a show that is still airing, else 0.
+  function releasedOf(e) {
+    return e.status === "RELEASING" && e.next_episode ? e.next_episode - 1 : 0;
+  }
+  function hasTotal(e) { return e.total !== null && e.total !== undefined; }
+  function progressOf(e) {
+    return { watched: e.watched, total: hasTotal(e) ? e.total : Math.max(e.known, releasedOf(e)) };
+  }
+  // The last episode to draw. Files can be numbered past the total.
+  function lastEpisode(e) {
+    return e.numbers.reduce(function (a, b) { return Math.max(a, b); }, Math.max(progressOf(e).total, e.watched));
+  }
+  function episodeState(e, n) {
+    return n <= e.watched ? "seen" : e.numbers.indexOf(n) !== -1 ? "ready" : "none";
+  }
+  var STATE_LABELS = { seen: "watched", ready: "ready to play", none: "not on disk" };
+
+  function leftText(e) {
+    var ready = e.numbers.filter(function (n) { return n > e.watched; }).length;
+    if (e.finished) return "Finished";
+    if (!e.watched) return ready ? episodes(ready) + " ready" : "Nothing on disk";
+    var left = progressOf(e).total - e.watched;
+    if (left > 0) return left + (hasTotal(e) || !releasedOf(e) ? " left" : " behind");
+    return ready ? episodes(ready) + " ready" : "All watched";
+  }
+
+  function downloadedText(e) {
+    var released = releasedOf(e);
+    if (!released) return "";
+    var latest = e.latest_downloaded === null || e.latest_downloaded === undefined ? e.known : e.latest_downloaded;
+    return latest < released ? latest + " of " + released + " aired episodes downloaded" : "";
+  }
+
+  // The value the library is sorted by, so the order explains itself.
+  function sortValue(e) {
+    if (state.sort === "score") return e.score ? "score " + fmtScore(e.score) : "no score";
+    if (state.sort === "year") return e.year ? String(e.year) : "no year";
+    if (state.sort === "size") return fmtSize(e.size);
+    if (state.sort === "last-watched") {
+      return state.lastWatchedByName[e.name] ? "watched " + fmtDate(state.lastWatchedByName[e.name]) : "";
     }
-    if (e.size) parts.push(fmtSize(e.size));
-    if (timeLeft(e)) parts.push(timeLeft(e));
-    return parts.join(" · ");
+    return "";
+  }
+
+  // Progress as one block per episode, or a smooth bar when there are too
+  // many to tell apart.
+  function stripHtml(e) {
+    var last = lastEpisode(e);
+    if (!last) return "";
+    var ready = e.numbers.filter(function (n) { return n > e.watched; }).length;
+    var label = ' role="img" aria-label="' + e.watched + " of " + last + " watched, " + ready + ' ready to play"';
+    if (last > 26) {
+      return '<div class="strip-bar"' + label + ' style="--a:' + (e.watched / last * 100) + "%;--b:" +
+        ((e.watched + ready) / last * 100) + '%"></div>';
+    }
+    var blocks = "";
+    for (var n = 1; n <= last; n++) blocks += '<i class="' + episodeState(e, n) + '"></i>';
+    return '<div class="strip"' + label + ">" + blocks + "</div>";
   }
 
   function timeLeft(e) {
     if (!e.minutes_left || e.finished) return "";
     var hours = Math.round(e.minutes_left / 60);
-    return e.minutes_left < 60 ? "about " + e.minutes_left + " min left"
-      : "about " + hours + (hours === 1 ? " hour left" : " hours left");
+    return e.minutes_left < 60 ? "about " + e.minutes_left + " min"
+      : "about " + hours + (hours === 1 ? " hour" : " hours");
   }
 
   function relatedHtml(show) {
@@ -395,113 +510,180 @@
     var today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     var day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
     var diff = Math.round((day - today) / 86400000);
-    var label, cls = "airing-chip";
-    if (diff === 0) { label = "Today"; cls += " today"; }
-    else if (diff === 1) { label = "Tomorrow"; cls += " tomorrow"; }
-    else { label = WEEKDAYS[d.getDay()]; }
+    var label = diff === 0 ? "Airs today" : diff === 1 ? "Airs tomorrow" : "Airs " + WEEKDAYS[d.getDay()];
     var when = d.toLocaleString(undefined, {
       weekday: "short", month: "short", day: "numeric",
       hour: "numeric", minute: "2-digit"
     });
-    return '<span class="' + cls + '" title="Next episode ' + esc(when) + '">' + label + "</span>";
+    return '<span class="tag" title="Next episode ' + esc(when) + '">' + label + "</span>";
+  }
+
+  // Opening tag shared by every clickable show in the library.
+  function cardOpen(e, cls) {
+    return '<div class="card tinted ' + cls + (state.selectedKey === e.key ? " selected" : "") +
+      '" tabindex="-1" data-key="' + esc(e.key) + '"' + tint(e) + ">";
+  }
+  function cardTitle(e) {
+    return '<h3><button type="button" class="open-show">' + esc(e.title || e.name) + "</button></h3>";
+  }
+  function playBtn(e, cls, text) {
+    if (!e.next_on_disk) return "";
+    return '<button type="button" class="play ' + cls + '" data-item="' + e.next_index + '" aria-label="' +
+      esc("Play episode " + e.next_on_disk + " of " + (e.title || e.name)) + '">' + icon("play") + text + "</button>";
+  }
+  function missingHtml(e) {
+    return warnsMissing(e) ? '<p class="warn-text">' + esc(missingText(e)) + "</p>" : "";
+  }
+
+  function stageHtml(e) {
+    return cardOpen(e, "stage") + '<div class="stage-text"><p>Pick up where you left off</p>' + cardTitle(e) +
+      stripHtml(e) + '<div class="cta">' + playBtn(e, "primary", "Play episode " + esc(e.next_on_disk)) +
+      "<span>" + esc([leftText(e), timeLeft(e)].filter(Boolean).join(", ")) + "</span></div>" + missingHtml(e) +
+      '</div><div class="stage-art">' + coverHtml(e, true) + "</div></div>";
+  }
+
+  function continueHtml(e) {
+    return cardOpen(e, "cont") + '<div class="cont-art">' + coverHtml(e) + '</div><div class="cont-text">' +
+      cardTitle(e) + "<p>" + esc(leftText(e)) + "</p>" + missingHtml(e) + stripHtml(e) + "</div>" +
+      playBtn(e, "round", esc(e.next_on_disk)) + "</div>";
+  }
+
+  function tileHtml(e) {
+    var title = e.title || e.name;
+    var lines = [leftText(e), sortValue(e)].filter(Boolean).join(", ");
+    return cardOpen(e, "tile") + '<div class="cover-plate">' + coverHtml(e) +
+      (e.on_hold ? '<span class="tag">On hold</span>' : airingChip(e)) +
+      '<button type="button" class="card-fav' + (e.favorite ? " is-fav" : "") + '" aria-pressed="' + !!e.favorite +
+        '" aria-label="' + esc("Favorite " + title) + '" title="Favorite">' + icon("heart") + "</button>" +
+      playBtn(e, "over", "Play episode " + esc(e.next_on_disk)) + "</div>" +
+      cardTitle(e) + stripHtml(e) + "<p>" + esc(lines) + "</p>" +
+      (downloadedText(e) ? "<p>" + esc(downloadedText(e)) + "</p>" : "") + missingHtml(e) + "</div>";
+  }
+
+  // One row of the Watching tab: a bar for what is watched, then an episode
+  // per slot. A long show spends its slots on the episodes that come next.
+  var SLOTS = 13;
+  function sheetRowHtml(e) {
+    var last = lastEpisode(e), left = last - e.watched, first = e.watched + 1;
+    var bar, shown, html = "";
+    if (last <= SLOTS) { bar = e.watched; shown = left; }
+    else if (left <= SLOTS - 4) { bar = Math.min(e.watched, SLOTS - left); shown = left; }
+    else {
+      bar = Math.min(e.watched, 4);
+      shown = SLOTS - 1 - bar;
+      if (e.next_on_disk >= first + shown) first = Math.min(e.next_on_disk, last - shown + 1);
+    }
+    for (var n = first; n < first + shown; n++) {
+      var st = episodeState(e, n);
+      if (n === e.next_on_disk) html += playBtn(e, "slot next", esc(n));
+      else if (st === "ready") {
+        html += '<button type="button" class="play slot ready" tabindex="-1" data-item="' + e.numbers.indexOf(n) +
+          '" aria-label="Play episode ' + n + '" title="Play episode ' + n + '"><b>' + n + "</b></button>";
+      } else html += '<span class="slot" title="Episode ' + n + ": " + STATE_LABELS[st] + '">' + n + "</span>";
+    }
+    var more = last - (first + shown - 1);
+    return cardOpen(e, "row") + '<div class="row-art">' + coverHtml(e) + '</div><div class="row-text">' + cardTitle(e) +
+      "<p>" + esc([e.watched + " watched", leftText(e), timeLeft(e)].filter(Boolean).join(", ")) + "</p>" +
+      missingHtml(e) + stripHtml(e) + '</div><span class="done" style="grid-column:span ' + bar + '"></span>' + html +
+      (more > 0 ? '<button type="button" class="slot open-show" tabindex="-1" title="See all episodes">+' + more + "</button>" : "") +
+      "</div>";
   }
 
   function renderLibrary() {
-    var c = counts();
-    $("#count-all").textContent = "(" + c.all + ")";
-    $("#count-watching").textContent = "(" + c.watching + ")";
-    $("#count-ongoing").textContent = "(" + c.ongoing + ")";
-    $("#count-completed").textContent = "(" + c.completed + ")";
-    $("#count-favorites").textContent = "(" + c.favorites + ")";
-    $("#count-finished").textContent = "(" + c.finished + ")";
     document.querySelectorAll("#tabs button[data-tab]").forEach(function (btn) {
-      btn.classList.toggle("active", btn.getAttribute("data-tab") === state.tab);
+      var on = btn.getAttribute("data-tab") === state.tab;
+      btn.classList.toggle("active", on);
+      if (on) btn.setAttribute("aria-current", "true"); else btn.removeAttribute("aria-current");
     });
-    var favBtn = $("#fav-btn");
-    if (favBtn && state.detail) favBtn.textContent = state.detail.favorite ? "♥ Favorited" : "♡ Favorite";
-
-    // Watching has its own fixed order, and Finished is not sorted.
-    var fixedOrder = state.tab === "watching" || state.tab === "finished";
-    $("#sort-label").hidden = $("#sort-dir-btn").hidden = fixedOrder;
 
     var grid = $("#grid");
+    var lead = $("#lead");
+    var head = $("#library-head");
     var finishedList = $("#finished-list");
     var empty = $("#library-empty");
-
-    if (state.tab === "finished") {
-      grid.hidden = true;
-      finishedList.hidden = false;
-      empty.hidden = true;
+    var isFinished = state.tab === "finished";
+    grid.hidden = isFinished;
+    finishedList.hidden = !isFinished;
+    lead.innerHTML = "";
+    if (isFinished) {
+      head.hidden = empty.hidden = true;
       renderFinished(finishedList);
       return;
     }
-    grid.hidden = false;
-    finishedList.hidden = true;
 
     var list = filteredEntries();
-    grid.innerHTML = list.map(function (e, i) {
-      var p = progressOf(e);
-      var pct = p.total ? Math.min(100, Math.round((p.watched / p.total) * 100)) : 0;
-      var cover = e.cover
-        ? '<img src="' + esc(e.cover) + '" alt="" loading="lazy">'
-        : '<div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div>";
-      var stamp = e.finished ? '<span class="finished-stamp">FINISHED</span>'
-        : e.on_hold ? '<span class="finished-stamp hold-stamp">ON HOLD</span>' : "";
-      var favBtn =
-        '<button type="button" class="card-fav' + (e.favorite ? " is-fav" : "") +
-        '" data-key="' + esc(e.key) + '" tabindex="-1" aria-pressed="' + (e.favorite ? "true" : "false") +
-        '" aria-label="' + esc(e.favorite ? "Unfavorite " : "Favorite ") + esc(e.title || e.name) +
-        '" title="' + esc(e.favorite ? "Unfavorite" : "Favorite") + '">' +
-        (e.favorite ? "♥" : "♡") + "</button>";
-      var next = e.next_on_disk
-        ? '<button type="button" class="card-next" data-key="' + esc(e.key) + '" data-item="' + e.next_index +
-          '" tabindex="-1" aria-label="' + esc("Play episode " + e.next_on_disk + " of " + (e.title || e.name)) +
-          '">▶ Play ep ' + esc(e.next_on_disk) + "</button>"
-        : "";
-      return '<div class="card' + (state.selectedKey === e.key ? " selected" : "") + '" role="option" tabindex="-1" data-key="' + esc(e.key) + '" data-index="' + i + '">' +
-        '<div class="cover-plate">' + cover + airingChip(e) + stamp + favBtn + "</div>" +
-        '<div class="card-title">' + esc(e.title || e.name) + "</div>" +
-        '<div class="card-meta">' + esc(metaLine(e)) + "</div>" +
-        '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
-        next +
-        (warnsMissing(e) ? '<div class="card-missing">⚠ ' + esc(missingText(e)) + "</div>" : "") +
-        "</div>";
-    }).join("");
-
     empty.hidden = list.length > 0;
+    head.hidden = !list.length || state.tab === "watching"; // Watching has its own order
     if (!list.length) {
       empty.textContent = state.query
         ? "No shows match that search."
         : state.tab === "watching"
           ? "Nothing in progress. Shows you have started appear here while they have an episode ready to play."
-          : "No shows here yet. Add a library root in Settings.";
+          : state.tab === "favorites"
+            ? "No favorites yet. Use the heart on a cover to add one."
+            : "No shows here yet. Add a library folder in Settings.";
     }
-    grid.querySelectorAll(".card").forEach(function (card) {
-      card.addEventListener("click", function () {
-        selectEntry(card.getAttribute("data-key"), false);
-        openDetail(card.getAttribute("data-key"));
-      });
-    });
-    grid.querySelectorAll(".card-next").forEach(function (btn) {
-      btn.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        playItem(btn.getAttribute("data-key"), Number(btn.getAttribute("data-item")));
-      });
-    });
-    grid.querySelectorAll(".card-fav").forEach(function (btn) {
-      btn.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        ev.preventDefault();
-        if (btn.disabled) return;
-        btn.disabled = true;
-        toggleFavorite(btn.getAttribute("data-key")).then(function () {
-          btn.disabled = false;
-        }, function () {
-          btn.disabled = false;
-        });
-      });
+
+    if (state.tab === "watching") {
+      grid.className = "sheet";
+      grid.innerHTML = list.map(sheetRowHtml).join("") + (list.length
+        ? '<p class="legend"><i class="done"></i>Watched <b>5</b>Ready to play <span>6</span>Not on disk</p>' : "");
+      return;
+    }
+
+    var watching = state.tab === "all" && !state.query
+      ? list.filter(isWatching).sort(byLastWatched) : [];
+    if (watching.length) {
+      list = list.filter(function (e) { return !isWatching(e); });
+      var more = watching.slice(1, 7);
+      lead.innerHTML = stageHtml(watching[0]) + (more.length
+        ? '<div class="library-head"><h2>Continue watching</h2>' +
+          (watching.length > 7 ? '<button type="button" class="quiet" id="see-watching">See all ' + watching.length + "</button>" : "") +
+          '</div><div class="cont-grid">' + more.map(continueHtml).join("") + "</div>"
+        : "");
+      head.hidden = !list.length;
+    }
+    $("#library-title").textContent = watching.length ? "Everything else" : shows(list.length);
+    grid.className = "grid";
+    grid.innerHTML = list.map(tileHtml).join("");
+  }
+
+  function openTab(tab) {
+    if (tab === state.tab && !state.detailKey) { window.scrollTo(0, 0); return; }
+    state.tab = tab;
+    state.selectedKey = null;
+    state.detailKey = null;
+    state.detail = null;
+    transition(function () {
+      showView("library");
+      renderLibrary();
+      // Gone at the next render, so the bars are only drawn on arrival.
+      if (tab === "watching") $("#grid").classList.add("arriving");
+      window.scrollTo(0, 0);
     });
   }
+
+  $("#library").addEventListener("click", function (ev) {
+    if (ev.target.closest("#see-watching")) {
+      openTab("watching");
+      return;
+    }
+    var card = ev.target.closest(".card");
+    if (!card) return;
+    var key = card.getAttribute("data-key");
+    var play = ev.target.closest(".play");
+    var fav = ev.target.closest(".card-fav");
+    if (play) {
+      playItem(key, Number(play.getAttribute("data-item")));
+    } else if (fav) {
+      if (fav.disabled) return;
+      fav.disabled = true;
+      toggleFavorite(key).then(function () { fav.disabled = false; });
+    } else {
+      selectEntry(key, false);
+      openDetail(key);
+    }
+  });
 
   function renderFinished(container) {
     var rows = state.finished.slice().sort(function (a, b) {
@@ -511,9 +693,8 @@
     rows.forEach(function (f) { if (typeof f.total === "number") totalEps += f.total; });
     var html = '<div class="finished-head">' +
       "<h2>Finished</h2>" +
-      '<span class="muted mono">' + rows.length + " show" + (rows.length === 1 ? "" : "s") +
-      " · " + totalEps + " episodes</span>" +
-      '<button type="button" id="finish-add-open" class="primary">Add by AniList URL…</button>' +
+      '<span class="muted">' + shows(rows.length) + ", " + episodes(totalEps) + "</span>" +
+      '<button type="button" id="finish-add-open" class="primary">Add by AniList link…</button>' +
       "</div>";
     if (!rows.length) {
       html += '<p class="empty-note">Nothing finished yet. Mark a show finished from its detail view, or add one by AniList URL.</p>';
@@ -523,8 +704,8 @@
           ? '<img src="' + esc(f.cover) + '" alt="">'
           : '<div class="initial-tile">' + esc(initialOf(f.title || f.name)) + "</div>";
         var meta = [fmtDate(f.finished_at),
-          (f.total !== null && f.total !== undefined ? f.total + " eps" : ""),
-          f.rewatches ? "rewatch ×" + f.rewatches : ""].filter(Boolean).join(" · ");
+          (f.total !== null && f.total !== undefined ? episodes(f.total) : ""),
+          f.rewatches ? "rewatched " + f.rewatches + (f.rewatches === 1 ? " time" : " times") : ""].filter(Boolean).join(", ");
         return '<div class="finished-row">' +
           '<span class="thumb">' + thumb + "</span>" +
           "<span><span class=\"f-title\">" + esc(f.title || f.name || f.key) + "</span><br>" +
@@ -557,19 +738,40 @@
 
   // ---------- detail view ----------
   function openDetail(key) {
+    var fromLibrary = !libraryEl.hidden;
+    if (fromLibrary) state.libraryScroll = window.scrollY;
     state.detailKey = key;
     state.selectedKey = key;
     state.deleteTicks = {};
-    showView("detail");
-    loadDetail(key)
-      .then(function () { window.scrollTo(0, 0); })
-      .catch(function (err) {
+    state.episodePage = null;
+    api("/api/show?key=" + encodeURIComponent(key)).then(function (show) {
+      if (state.detailKey !== key) return; // another view took over
+      transition(function () {
         if (state.detailKey !== key) return;
-        state.detailKey = null;
-        showView(state.roots.length ? "library" : "setup");
-        renderLibrary();
-        toastError(err);
-      });
+        state.detail = show;
+        showView("detail");
+        renderDetail(show);
+        window.scrollTo(0, 0);
+      }, fromLibrary ? cardCover(key) : heroCover(), heroCover);
+    }).catch(function (err) {
+      if (state.detailKey !== key) return;
+      state.detailKey = null;
+      showView(state.roots.length ? "library" : "setup");
+      renderLibrary();
+      toastError(err);
+    });
+  }
+
+  // Back to the library, where it was left.
+  function closeDetail() {
+    var key = state.detailKey;
+    state.detailKey = null;
+    state.detail = null;
+    transition(function () {
+      showView("library");
+      renderLibrary();
+      window.scrollTo(0, state.libraryScroll || 0);
+    }, heroCover(), function () { return cardCover(key); });
   }
 
   function refreshDetail(scroll) {
@@ -599,27 +801,67 @@
     // state.nameMode, which loadSettings() seeds on boot.
   }
 
-  function coverBlock(e, big) {
-    if (e.cover) {
-      return '<div class="cover-plate"><img src="' + esc(e.cover) + '" alt=""></div>';
+  // Numbered blocks, one per episode; a hundred at a time for long shows.
+  var PAGE = 100;
+  function blocksHtml(show) {
+    var last = lastEpisode(show);
+    if (!last) return "";
+    var pages = Math.ceil(last / PAGE);
+    var current = Math.min(pages - 1, Math.floor(show.watched / PAGE));
+    var page = state.episodePage === null ? current : Math.min(state.episodePage, pages - 1);
+    var html = "";
+    if (pages > 1) {
+      var previous = -1;
+      html += '<div class="ranges" role="group" aria-label="Episode range">';
+      for (var i = 0; i < pages; i++) {
+        // The first, the last, and those around the open and current ones.
+        if (i > 0 && i < pages - 1 && Math.abs(i - page) > 1 && i !== current) continue;
+        if (i - previous > 1) html += "<span>…</span>";
+        previous = i;
+        html += '<button type="button" data-page="' + i + '" aria-pressed="' + (i === page) + '">' +
+          (i * PAGE + 1) + "–" + Math.min(last, (i + 1) * PAGE) + "</button>";
+      }
+      html += "</div>";
     }
-    return '<div class="cover-plate"><div class="initial-tile">' + esc(initialOf(e.title || e.name)) + "</div></div>";
+    html += '<div class="blocks" style="--cols:' + (last <= SLOTS ? last : last <= SLOTS * 2 ? SLOTS : 20) + '">';
+    for (var n = page * PAGE + 1; n <= Math.min(last, (page + 1) * PAGE); n++) {
+      var st = episodeState(show, n);
+      var index = show.numbers.indexOf(n);
+      // The table below plays the same files, so these stay out of the Tab order.
+      html += index === -1
+        ? '<span class="' + st + '" title="Episode ' + n + ": " + STATE_LABELS[st] + '">' + n + "</span>"
+        : '<button type="button" tabindex="-1" class="' + st + '" data-item="' + index +
+          '" aria-label="Play episode ' + n + '" title="Play episode ' + n + '">' + n + "</button>";
+    }
+    return html + "</div>";
+  }
+
+  function factsText(show) {
+    var facts = [show.year, hasTotal(show) ? episodes(show.total) : "", (show.genres || []).join(", ")]
+      .filter(Boolean).join(", ");
+    if (facts) facts += ".";
+    if (show.score !== null && show.score !== undefined) facts += " Scored " + fmtScore(show.score) + " on AniList.";
+    return facts.trim();
+  }
+
+  function statusText(show) {
+    var parts = [];
+    if (show.finished) {
+      parts.push("Finished" + (show.finished_at ? " " + fmtDate(show.finished_at) : "") +
+        (show.rewatches ? ", rewatched " + show.rewatches + (show.rewatches === 1 ? " time" : " times") : ""));
+    }
+    if (show.on_hold) parts.push("On hold");
+    if (show.next_airing_at) {
+      parts.push("Episode " + (show.next_episode || "") + " airs " + fmtDateTime(show.next_airing_at));
+    }
+    if (downloadedText(show)) parts.push(downloadedText(show));
+    parts.push(show.available ? episodes(show.available) + " on disk, " + fmtSize(show.size) : "Nothing on disk");
+    if (timeLeft(show)) parts.push(timeLeft(show).replace(/^a/, "A") + " left");
+    return parts.join(". ") + ".";
   }
 
   function renderDetail(show) {
     var p = progressOf(show);
-    var pct = p.total ? Math.min(100, Math.round((show.watched / p.total) * 100)) : 0;
-    var chips = [];
-    if (show.year) chips.push('<span class="chip">' + esc(show.year) + "</span>");
-    if (show.score !== null && show.score !== undefined) chips.push('<span class="chip">★ ' + esc(fmtScore(show.score)) + "</span>");
-    if (show.status) chips.push('<span class="chip">' + esc(String(show.status).toLowerCase()) + "</span>");
-    if (show.root_kind) chips.push('<span class="chip">' + esc(show.root_kind) + "</span>");
-    if (show.total !== null && show.total !== undefined) chips.push('<span class="chip">' + esc(show.total) + " episodes</span>");
-    (show.genres || []).forEach(function (g) { chips.push('<span class="chip">' + esc(g) + "</span>"); });
-    if (show.finished) chips.push('<span class="chip ok">finished' + (show.finished_at ? " · " + esc(fmtDate(show.finished_at)) : "") + "</span>");
-    if (show.on_hold) chips.push('<span class="chip">on hold</span>');
-    if (show.rewatches) chips.push('<span class="chip">rewatches: ' + esc(show.rewatches) + "</span>");
-
     var altTitles = [show.title_romaji, show.title_english, show.title_native]
       .filter(function (t, i, arr) { return t && arr.indexOf(t) === i && t !== show.title; });
 
@@ -627,13 +869,11 @@
       ? '<p class="synopsis">' + safeDescriptionHtml(show.description) + "</p>"
       : "";
 
-    var prevDisabled = show.watched <= 0 ? " disabled" : "";
-
     var itemsHtml = "";
     var lastGroup = null;
     (show.items || []).forEach(function (item) {
       if (item.group && item.group !== lastGroup) {
-        itemsHtml += '<tr class="group-row"><td colspan="6">' + esc(item.group) + "</td></tr>";
+        if (item.group !== ".") itemsHtml += '<tr class="group-row"><td colspan="5">' + esc(item.group) + "</td></tr>";
         lastGroup = item.group;
       }
       var rowClass = item.number <= show.watched ? ' class="watched-row"' : "";
@@ -642,101 +882,115 @@
       itemsHtml += "<tr" + rowClass + ' data-index="' + item.index + '">' +
         '<td><input type="checkbox" class="ep-tick" aria-label="' + esc("Select " + item.label) + '"' + ticked + noDelete + "></td>" +
         '<td class="num">' + esc(item.number) + "</td>" +
-        "<td>" + esc(item.label) + (item.kind === "disc" ? ' <span class="muted mono">[disc]</span>' : "") + "</td>" +
+        "<td>" + esc(item.label) + (item.kind === "disc" ? ' <span class="muted">(disc)</span>' : "") + "</td>" +
         '<td class="num">' + esc(fmtSize(item.size)) + "</td>" +
-        '<td class="num mono">' + esc(item.kind || "") + "</td>" +
         '<td class="row-actions">' +
-          '<button type="button" class="ep-watch" title="Watched through here">✓</button> ' +
-          '<button type="button" class="ep-play">Play</button> ' +
-          '<button type="button" class="ep-reveal">Reveal</button> ' +
-          '<button type="button" class="ep-delete"' + noDelete + ">Delete</button>" +
+          '<button type="button" class="icon-btn ep-play" aria-label="' + esc("Play " + item.label) + '" title="Play">' + icon("play") + "</button>" +
+          '<button type="button" class="icon-btn ep-watch" aria-label="' + esc("Watched through " + item.label) + '" title="Watched through here">' + icon("check") + "</button>" +
+          '<button type="button" class="icon-btn ep-reveal" aria-label="' + esc("Show " + item.label + " in its folder") + '" title="Show in folder">' + icon("folder") + "</button>" +
+          '<button type="button" class="icon-btn ep-delete" aria-label="' + esc("Delete " + item.label) + '" title="Delete"' + noDelete + ">" + icon("trash") + "</button>" +
         "</td></tr>";
     });
     if (!(show.items || []).length) {
-      itemsHtml = '<tr><td colspan="6" class="muted">No playable items found in this folder.</td></tr>';
+      itemsHtml = '<tr><td colspan="5" class="muted">No playable files in this folder.</td></tr>';
     }
 
     var historyHtml = (show.history || []).map(function (rec) {
       var when = fmtDateTime(rec.ts);
       var range = (rec.from !== undefined && rec.to !== undefined)
-        ? esc(rec.from) + " → " + esc(rec.to)
+        ? "Episode " + esc(rec.from) + " to " + esc(rec.to)
         : "";
       return "<li>" + range +
-        ' <span class="h-meta">' + esc(rec.kind || "") + (when ? " · " + esc(when) : "") + "</span></li>";
+        ' <span class="h-meta">' + esc([when, rec.kind === "undo" ? "undone" : ""].filter(Boolean).join(", ")) + "</span></li>";
     }).join("");
     if (!historyHtml) historyHtml = '<li class="muted">No progress changes yet.</li>';
 
-    var finishBand = show.finished
-      ? '<button type="button" id="unfinish-btn">Unmark finished</button>' +
-        '<button type="button" id="rewatch-btn">Rewatch — mark finished again</button>' +
-        '<span class="muted mono">finished ' + esc(fmtDate(show.finished_at)) +
-          (show.rewatches ? " · rewatches: " + esc(show.rewatches) : "") + "</span>"
-      : '<button type="button" id="finish-btn" class="primary">Mark finished</button>' +
-        '<span class="muted mono">rewatches: ' + esc(show.rewatches || 0) + "</span>";
+    var hasDetails = !!(show.title_romaji || show.title_english || show.total || show.score || show.status || show.description);
 
     $("#detail-body").innerHTML =
-      '<div class="hero">' +
-        '<div class="hero-cover">' + coverBlock(show) + "</div>" +
+      '<article class="hero tinted"' + tint(show) + ">" +
+        '<div class="cover-plate">' + coverHtml(show, true) + "</div>" +
         '<div class="hero-main">' +
           "<h1>" + esc(show.title || show.name) + "</h1>" +
-          (altTitles.length ? '<div class="alt-titles">' + altTitles.map(esc).join(" · ") + "</div>" : "") +
-          '<div class="chips">' + chips.join("") + "</div>" +
-          synopsis +
-          '<div class="muted mono">' + esc(progressOf(show).watched) + "/" +
-            esc(p.total === null || p.total === undefined ? "?" : p.total) +
-            " watched · " + esc(show.available) + " on disk" +
-            (show.size ? " · " + esc(fmtSize(show.size)) : "") +
-            (timeLeft(show) ? " · " + esc(timeLeft(show)) : "") + "</div>" +
-          '<div class="progress-rule' + (pct >= 100 ? " complete" : "") + '"><div style="width:' + pct + '%"></div></div>' +
-          relatedHtml(show) +
+          (altTitles.length ? '<p class="alt-titles">' + altTitles.map(function (a) { return "<span>" + esc(a) + "</span>"; }).join("") + "</p>" : "") +
+          (factsText(show) ? "<p>" + esc(factsText(show)) + "</p>" : "") +
+          '<div class="cta">' +
+            (show.next_on_disk
+              ? '<button type="button" id="play-next-btn" class="primary">' + icon("play") + "Play episode " + esc(show.next_on_disk) + "</button>"
+              : "") +
+            '<div class="stepper" role="group" aria-label="Watched episodes">' +
+              '<button type="button" id="watch-minus" class="icon-btn" aria-label="One less watched"' + (show.watched <= 0 ? " disabled" : "") + ">" + icon("minus") + "</button>" +
+              '<input type="number" id="watch-set-input" min="0" value="' + esc(show.watched) + '" aria-label="Watched count">' +
+              "<span>of " + esc(p.total || "?") + " watched</span>" +
+              '<button type="button" id="watch-plus" class="icon-btn" aria-label="One more watched">' + icon("plus") + "</button>" +
+              '<button type="button" id="watch-undo" class="icon-btn" aria-label="Undo last progress change" title="Undo last progress change (u)">' + icon("undo") + "</button>" +
+            "</div>" +
+          "</div>" +
+          '<div id="blocks">' + blocksHtml(show) + "</div>" +
+          "<p>" + esc(statusText(show)) + "</p>" +
+          (show.missing.length
+            ? '<p class="missing-note">' +
+                (show.hide_missing ? "Missing-episode warning hidden for this show. " : '<span class="warn-text">' + esc(missingText(show)) + ".</span> ") +
+                '<button type="button" id="missing-btn" class="quiet">' +
+                (show.hide_missing ? "Show again" : "Hide for this show") + "</button></p>"
+            : "") +
+          synopsis + relatedHtml(show) +
+          '<div class="detail-actions">' +
+            '<button type="button" id="fav-btn" class="quiet' + (show.favorite ? " is-fav" : "") + '" aria-pressed="' + !!show.favorite + '">' + icon("heart") + (show.favorite ? "Favorited" : "Favorite") + "</button>" +
+            '<button type="button" id="open-folder-btn" class="quiet">' + icon("folder") + "Open folder</button>" +
+            (show.finished
+              ? '<button type="button" id="rewatch-btn" class="quiet">' + icon("check") + "Log a rewatch</button>"
+              : '<button type="button" id="finish-btn" class="quiet">' + icon("check") + "Mark finished</button>") +
+            '<details class="menu"><summary class="quiet">' + icon("more") + "More</summary>" +
+              '<div class="menu-items">' +
+                (show.finished ? '<button type="button" id="unfinish-btn">Unmark finished</button>' : "") +
+                '<button type="button" id="hold-btn">' + (show.on_hold ? "Take off hold" : "Put on hold") + "</button>" +
+                '<button type="button" id="move-btn">Move to another library folder…</button>' +
+                '<button type="button" id="refresh-one-btn">Refresh details</button>' +
+                '<button type="button" id="pin-btn">' + (hasDetails ? "Re-pin to another AniList entry…" : "Pin to an AniList entry…") + "</button>" +
+                '<button type="button" id="unpin-btn"' + (hasDetails ? "" : " disabled") + ">Unpin from AniList</button>" +
+                '<button type="button" id="anilist-link">Open on AniList</button>' +
+                '<button type="button" id="nyaa-link">Search on Nyaa</button>' +
+              "</div></details>" +
+          "</div>" +
         "</div>" +
-      "</div>" +
-      (show.missing.length
-        ? '<p class="missing-note' + (show.hide_missing ? " muted" : "") + '">' +
-            (show.hide_missing ? "Missing-episode warning hidden for this show. " : "⚠ " + esc(missingText(show)) + ". ") +
-            '<button type="button" id="missing-btn">' +
-            (show.hide_missing ? "Show again" : "Hide for this show") + "</button></p>"
-        : "") +
-      '<div class="band" aria-label="Watch controls">' +
-        '<span class="band-label">WATCHED</span>' +
-        '<button type="button" id="watch-minus"' + prevDisabled + ">−</button>" +
-        '<span class="watch-count">' + esc(show.watched) + " / " + esc(p.total === null || p.total === undefined ? "?" : p.total) + "</span>" +
-        '<button type="button" id="watch-plus">+</button>' +
-        '<input type="number" id="watch-set-input" min="0" value="' + esc(show.watched) + '" aria-label="Set watched count">' +
-        '<button type="button" id="watch-set">Set</button>' +
-        '<button type="button" id="watch-undo" title="Undo last progress change (u)">Undo</button>' +
-        (show.next_on_disk
-          ? '<button type="button" id="play-next-btn" class="primary">▶ Play ep ' + esc(show.next_on_disk) + "</button>"
-          : "") +
-      "</div>" +
-      '<div class="band" aria-label="Finish controls">' +
-        '<span class="band-label">FINISHED</span>' + finishBand +
-      "</div>" +
-      '<div class="detail-actions">' +
-        '<button type="button" id="fav-btn">' + (show.favorite ? "♥ Favorited" : "♡ Favorite") + "</button>" +
-        '<button type="button" id="hold-btn">' + (show.on_hold ? "Take off hold" : "Put on hold") + "</button>" +
-        '<button type="button" id="open-folder-btn">Open folder</button>' +
-        '<button type="button" id="move-btn">Move…</button>' +
-        '<button type="button" id="pin-btn">' + (show.title_romaji || show.total ? "Re-pin AniList…" : "Pin to AniList…") + "</button>" +
-        '<button type="button" id="unpin-btn"' + (!(show.title_romaji || show.title_english || show.total || show.score || show.status || show.description) ? " disabled" : "") + ">Unpin</button>" +
-        '<button type="button" id="refresh-one-btn">Refresh metadata</button>' +
-        '<button type="button" id="anilist-link">AniList</button>' +
-        '<button type="button" id="nyaa-link">Nyaa</button>' +
-      "</div>" +
+      "</article>" +
       '<div class="detail-grid">' +
         '<section class="episodes">' +
-          '<div class="ep-head"><h3>EPISODES</h3>' +
-            '<button type="button" id="delete-watched-btn"' + (watchedItems(show).length ? "" : " disabled") + ">Delete watched…</button>" +
-            '<button type="button" id="delete-selected-btn"></button>' +
+          '<div class="ep-head"><h2>Episodes on disk</h2>' +
+            '<button type="button" id="delete-watched-btn" class="quiet"' + (watchedItems(show).length ? "" : " disabled") + ">Delete watched…</button>" +
+            '<button type="button" id="delete-selected-btn" class="quiet"></button>' +
           "</div>" +
-          '<table class="ep-table"><thead><tr>' +
-          '<th></th><th class="num">#</th><th>File</th><th class="num">Size</th><th class="num">Type</th><th></th>' +
-          "</tr></thead><tbody>" + itemsHtml + "</tbody></table></section>" +
-        '<aside class="side-col"><h3>RECENT HISTORY</h3>' +
+          '<table class="ep-table"><tbody>' + itemsHtml + "</tbody></table></section>" +
+        '<aside class="side-col"><h2>Recent history</h2>' +
           '<ul class="history-list">' + historyHtml + "</ul></aside>" +
       "</div>";
 
     wireDetail(show);
+    animateProgress(show);
+  }
+
+  // Newly watched blocks fill one after another. A change renders the page
+  // more than once, so a later render picks the animation up where it was.
+  var progress = { key: null, watched: 0, from: 0, at: 0 };
+  function animateProgress(show) {
+    if (progress.key !== show.key || show.watched !== progress.watched) {
+      progress = {
+        key: show.key, watched: show.watched, at: performance.now(),
+        from: progress.key === show.key ? progress.watched : show.watched
+      };
+    }
+    var elapsed = performance.now() - progress.at;
+    if (reducedMotion.matches || elapsed > 700) return;
+    var count = show.watched - progress.from;
+    document.querySelectorAll("#blocks .seen").forEach(function (block) {
+      var place = Number(block.textContent) - progress.from - 1;
+      if (place < 0) return;
+      block.animate(
+        [{ opacity: 0.25, transform: "scale(0.7)" }, { opacity: 1, transform: "none" }],
+        { duration: 260, delay: place * Math.min(35, 400 / count), easing: "cubic-bezier(0.2, 0.8, 0.2, 1)", fill: "backwards" }
+      ).currentTime = elapsed;
+    });
   }
 
   function afterDetailMutation(message) {
@@ -806,23 +1060,26 @@
   }
 
   function wireDetail(show) {
-    $("#detail-back").onclick = function () {
-      state.detailKey = null;
-      state.detail = null;
-      showView("library");
-      renderLibrary();
-    };
     var minus = $("#watch-minus");
     if (minus) minus.onclick = function () { setWatched(Math.max(0, show.watched - 1)); };
     $("#watch-plus").onclick = function () { setWatched(show.watched + 1); };
-    $("#watch-set").onclick = function () {
-      var v = parseInt($("#watch-set-input").value, 10);
-      if (isNaN(v) || v < 0) { toast("Enter a count of 0 or more.", true); return; }
-      setWatched(v);
+    $("#watch-set-input").onchange = function () {
+      var v = parseInt(this.value, 10);
+      if (isNaN(v) || v < 0) {
+        this.value = show.watched;
+        toast("Enter a count of 0 or more.", true);
+        return;
+      }
+      if (v !== show.watched) setWatched(v);
     };
-    $("#watch-set-input").addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter") { ev.preventDefault(); $("#watch-set").click(); }
-    });
+    $("#blocks").onclick = function (ev) {
+      var btn = ev.target.closest("button");
+      if (!btn) return;
+      if (btn.hasAttribute("data-item")) { playItem(show.key, Number(btn.getAttribute("data-item"))); return; }
+      state.episodePage = Number(btn.getAttribute("data-page"));
+      this.innerHTML = blocksHtml(show);
+      $('[data-page="' + state.episodePage + '"]', this).focus();
+    };
     $("#watch-undo").onclick = undoWatched;
     var playNext = $("#play-next-btn");
     if (playNext) playNext.onclick = function () { playItem(show.key, show.next_index); };
@@ -875,12 +1132,12 @@
         .catch(toastError);
     };
     $("#refresh-one-btn").onclick = function () {
-      toast("Refreshing metadata…");
+      toast("Refreshing details…");
       api("/api/refresh-one", { method: "POST", body: { key: show.key } })
         .then(function (r) {
           return afterDetailMutation(r.matched
-            ? "Metadata refreshed."
-            : "No matching AniList entry found. You can pin one yourself.");
+            ? "Details refreshed."
+            : "No matching AniList entry found. You can pin one yourself under More.");
         })
         .catch(toastError);
     };
@@ -929,10 +1186,9 @@
   function syncDeleteSelected(show) {
     var count = tickedItems(show).length;
     var btn = $("#delete-selected-btn");
-    btn.textContent = "Delete selected (" + count + ")…";
-    btn.disabled = count === 0;
+    btn.textContent = "Delete " + count + " selected…";
+    btn.hidden = count === 0;
   }
-  function episodes(n) { return n + " episode" + (n === 1 ? "" : "s"); }
 
   var deleteSeq = 0; // tells a late reply whether its dialog is still the open one
 
@@ -1139,26 +1395,35 @@
 
   // ---------- selection / keyboard ----------
   function visibleCards() {
-    return Array.prototype.slice.call(document.querySelectorAll("#grid .card"));
+    return Array.prototype.slice.call(document.querySelectorAll("#library .card"));
   }
   function selectEntry(key, focus) {
     state.selectedKey = key;
-    document.querySelectorAll("#grid .card").forEach(function (card) {
+    visibleCards().forEach(function (card) {
       var on = card.getAttribute("data-key") === key;
       card.classList.toggle("selected", on);
       if (on && focus) { card.focus(); card.scrollIntoView({ block: "nearest" }); }
     });
   }
+  // Rows differ in width and count, so up and down go by position on screen:
+  // the nearest row that way, then the closest card in it.
   function moveSelection(deltaCols, deltaRows) {
     var cards = visibleCards();
     if (!cards.length) return;
-    var grid = $("#grid");
-    var cols = Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(" ").length);
     var idx = cards.findIndex(function (c) { return c.getAttribute("data-key") === state.selectedKey; });
-    if (idx < 0) idx = 0;
-    var next = idx + deltaRows * cols + deltaCols;
-    next = Math.max(0, Math.min(cards.length - 1, next));
-    selectEntry(cards[next].getAttribute("data-key"), true);
+    var next = cards[idx < 0 ? 0 : Math.max(0, Math.min(cards.length - 1, idx + deltaCols))];
+    if (idx >= 0 && deltaRows) {
+      var from = cards[idx].getBoundingClientRect();
+      var best = Infinity;
+      cards.forEach(function (card) {
+        var box = card.getBoundingClientRect();
+        var down = (box.top - from.top) * deltaRows;
+        if (down < 1) return;
+        var score = down * 10000 + Math.abs(box.left - from.left);
+        if (score < best) { best = score; next = card; }
+      });
+    }
+    selectEntry(next.getAttribute("data-key"), true);
   }
 
   function isTypingTarget(el) {
@@ -1177,10 +1442,9 @@
     if (ev.key === "Escape") {
       if (closeTopDialog()) { ev.preventDefault(); return; }
       if (typing) { document.activeElement.blur(); return; }
-      if (state.detailKey) {
-        state.detailKey = null; state.detail = null;
-        showView("library"); renderLibrary();
-      }
+      var menu = $("details.menu[open]");
+      if (menu) { menu.open = false; $("summary", menu).focus(); return; }
+      if (state.detailKey) closeDetail();
       return;
     }
     if (typing) return;
@@ -1196,6 +1460,7 @@
       case "ArrowDown": case "j": if (!inDetail) { ev.preventDefault(); moveSelection(0, 1); } break;
       case "ArrowUp": case "k": if (!inDetail) { ev.preventDefault(); moveSelection(0, -1); } break;
       case "Enter":
+        if (document.activeElement.closest("button, a, summary")) break; // Enter presses it
         if (!inDetail && state.selectedKey) { ev.preventDefault(); openDetail(state.selectedKey); }
         break;
       case "f": {
@@ -1282,7 +1547,6 @@
           return '<button type="button" class="crumb" data-path="' + esc(seg.path) + '">' + esc(seg.label) + "</button>";
         }));
         $(".picker-crumbs", ctx.container).innerHTML = crumbs.join('<span class="muted">/</span>');
-        $(".picker-current", ctx.container).textContent = data.current || "";
         var upBtn = $(".picker-up", ctx.container);
         if (upBtn) upBtn.disabled = !data.parent;
         var dirs = $(".picker-dirs", ctx.container);
@@ -1290,7 +1554,7 @@
           ? data.dirs.map(function (d) {
               return '<button type="button" class="picker-dir" data-path="' + esc(d.path) + '">' + esc(d.name) + "</button>";
             }).join("")
-          : '<div class="muted" style="padding:10px 14px">No subfolders.</div>';
+          : '<div class="muted picker-none">No subfolders.</div>';
         dirs.querySelectorAll(".picker-dir").forEach(function (btn) {
           btn.onclick = function () { ctx.load(btn.getAttribute("data-path")); };
         });
@@ -1309,7 +1573,6 @@
           '<button type="button" class="picker-up">↑ Up</button>' +
           '<span class="picker-crumbs"></span>' +
         "</div>" +
-        '<div class="picker-current"></div>' +
         '<div class="picker-error" hidden></div>' +
         '<div class="picker-dirs"></div>' +
         '<div class="picker-foot">' +
@@ -1551,13 +1814,13 @@
         (isCurrent ? ' data-current="1"' : "") + ">" +
         '<span class="kind-badge ' + esc(r.kind) + '">' + esc(r.kind) + "</span>" +
         '<span class="path">' + esc(r.path) + "</span>" +
-        (isCurrent ? '<span class="muted mono">current</span>' : "") +
+        (isCurrent ? '<span class="muted">Current</span>' : "") +
         "</div>";
     }).join("");
     body.innerHTML =
       '<div class="field"><label>Source</label><div class="path-display">' + esc(sourcePath) + "</div></div>" +
       '<div class="field"><label>Destination library folder</label>' + rows + "</div>" +
-      '<div class="move-confirm muted" style="margin-bottom:12px">Pick a destination folder.</div>' +
+      '<div class="move-confirm muted">Pick a destination folder.</div>' +
       '<div class="inline-error move-error" hidden></div>' +
       '<div class="dialog-actions"><button type="button" id="move-cancel">Cancel</button>' +
       '<button type="button" id="move-confirm" class="primary" disabled>Move entry</button></div>';
@@ -1567,7 +1830,7 @@
         body.querySelectorAll(".move-root-row").forEach(function (r) { r.classList.remove("selected"); });
         row.classList.add("selected");
         chosen = row.getAttribute("data-path");
-        $(".move-confirm", body).textContent = "Move “" + (show.name || "") + "” → " + chosen;
+        $(".move-confirm", body).textContent = "Move “" + (show.name || "") + "” to " + chosen;
         $("#move-confirm", body).disabled = false;
         var errBox = $(".move-error", body);
         errBox.hidden = true; errBox.textContent = "";
@@ -1639,8 +1902,8 @@
         }
         results.innerHTML = list.map(function (r) {
           var title = r.title_english || r.title_romaji || ("AniList #" + r.anilist_id);
-          var meta = [r.year, r.score !== null && r.score !== undefined ? "★ " + fmtScore(r.score) : "", r.title_native]
-            .filter(Boolean).join(" · ");
+          var meta = [r.year, r.score !== null && r.score !== undefined ? "Score " + fmtScore(r.score) : "", r.title_native]
+            .filter(Boolean).join(", ");
           var cover = r.cover_url ? '<img src="' + esc(r.cover_url) + '" alt="">' : "";
           return '<div class="candidate-row" data-id="' + esc(r.anilist_id) + '" data-title="' + esc(title) + '">' +
             cover +
@@ -1723,7 +1986,7 @@
   $("#refresh-btn").addEventListener("click", function () {
     api("/api/refresh", { method: "POST", body: {} })
       .then(function () {
-        toast("Refreshing metadata in the background…");
+        toast("Refreshing show details in the background…");
         syncAsked = true;
         pollSync();
       })
@@ -1749,7 +2012,7 @@
   function checkSync() {
     api("/api/sync").then(function (s) {
       if (s.syncing) {
-        if (syncAsked) toast("Refreshing metadata… " + s.done + "/" + s.total);
+        if (syncAsked) toast("Refreshing show details… " + s.done + "/" + s.total);
         setTimeout(checkSync, 1200);
         return;
       }
@@ -1761,30 +2024,61 @@
           toast("Details not refreshed for " + s.failed + " of " + s.total +
             " show" + (s.total === 1 ? "" : "s") + ": " + s.error, true);
         } else if (asked) {
-          toast("Metadata refreshed.");
+          toast("Show details refreshed.");
         }
       });
     }).catch(function () { syncPolling = false; syncAsked = false; });
   }
 
+  // Menus close when one of their items is used or anything else is clicked.
+  document.addEventListener("click", function (ev) {
+    document.querySelectorAll("details.menu[open]").forEach(function (menu) {
+      if (!menu.contains(ev.target) || ev.target.closest(".menu-items button")) menu.open = false;
+    });
+  });
+
+  // "toggle" does not bubble. A menu near the bottom edge scrolls into view.
+  document.addEventListener("toggle", function (ev) {
+    if (ev.target.matches("details.menu[open]")) $(".menu-items", ev.target).scrollIntoView({ block: "nearest" });
+  }, true);
+
+  // The theme follows the system until it is switched here, and again once
+  // it is switched back to match.
+  var lightQuery = matchMedia("(prefers-color-scheme: light)");
+  function setTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    var label = "Switch to " + (theme === "dark" ? "light" : "dark") + " mode";
+    var btn = $("#theme-btn");
+    btn.innerHTML = icon(theme === "dark" ? "sun" : "moon");
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+  function systemTheme() { return lightQuery.matches ? "light" : "dark"; }
+  $("#theme-btn").addEventListener("click", function () {
+    var theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    transition(function () { setTheme(theme); });
+    try {
+      if (theme === systemTheme()) localStorage.removeItem("theme");
+      else localStorage.setItem("theme", theme);
+    } catch (e) { /* storage blocked: lasts until the page is reloaded */ }
+  });
+  lightQuery.addEventListener("change", function () {
+    var saved = null;
+    try { saved = localStorage.getItem("theme"); } catch (e) { /* see above */ }
+    if (!saved) setTheme(systemTheme());
+  });
+  setTheme(document.documentElement.dataset.theme);
+  $("#settings-btn").innerHTML = icon("settings");
+  $("#topbar .menu summary").innerHTML = icon("more");
+  $("#detail-back").innerHTML = icon("back") + "Library";
+
   $("#livechart-btn").addEventListener("click", function () { openExternal("livechart"); });
   $("#settings-btn").addEventListener("click", openSettings);
-  $("#detail-back").addEventListener("click", function () {
-    state.detailKey = null; state.detail = null;
-    showView("library"); renderLibrary();
-  });
+  $("#detail-back").addEventListener("click", closeDetail);
 
   document.querySelectorAll("#tabs button[data-tab]").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      state.tab = btn.getAttribute("data-tab");
-      state.selectedKey = null;
-      if (state.detailKey) {
-        state.detailKey = null;
-        state.detail = null;
-        showView("library");
-        window.scrollTo(0, 0);
-      }
-      renderLibrary();
+      openTab(btn.getAttribute("data-tab"));
     });
   });
 
@@ -1805,7 +2099,7 @@
   });
   function syncSortControls() {
     $("#sort-select").value = state.sort;
-    $("#sort-dir-btn").textContent = state.sortDir === 1 ? "Asc" : "Desc";
+    $("#sort-dir-btn").textContent = state.sortDir === 1 ? "Ascending" : "Descending";
   }
   syncSortControls();
   $("#sort-dir-btn").addEventListener("click", function () {

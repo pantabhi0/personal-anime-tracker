@@ -165,18 +165,27 @@ def test_empty_dialog_mount_present(client):
     assert "#empty-dialog" in http.get("/static/app.js").get_data(as_text=True)
 
 
-def test_static_style_css_served_with_mount_ids(client):
+def test_static_style_css_has_both_themes(client):
     http, _fake = client
     resp = http.get("/static/style.css")
     assert resp.status_code == 200
     body = resp.get_data(as_text=True)
-    for mount_id in ("#library", "#detail", "#setup"):
-        assert mount_id in body
+    assert "color-scheme: dark" in body
+    assert ':root[data-theme="light"]' in body
+
+
+def test_theme_switch_mount_present(client):
+    http, _fake = client
+    page = http.get("/").get_data(as_text=True)
+    assert 'id="theme-btn"' in page
+    # Set before the styles load, or the wrong theme flashes.
+    assert page.index("dataset.theme") < page.index("/static/style.css")
+    assert "#theme-btn" in http.get("/static/app.js").get_data(as_text=True)
 
 
 def test_static_fonts_served(client):
     http, _fake = client
-    resp = http.get("/static/fonts/ibm-plex-sans-latin.woff2")
+    resp = http.get("/static/fonts/schibsted-grotesk-latin.woff2")
     assert resp.status_code == 200
     assert len(resp.data) > 0
 
@@ -1367,6 +1376,7 @@ def test_next_index_plays_the_next_unwatched_episode(library_client, launcher):
     http.post("/api/watched", json={"key": key, "count": 1})
     entry = http.get("/api/library").get_json()["entries"][0]
     assert (entry["next_on_disk"], entry["next_index"]) == (2, 1)
+    assert entry["numbers"][entry["next_index"]] == entry["next_on_disk"]
     http.put("/api/settings", json={"player_preset": "custom", "player_custom_path": sys.executable})
     resp = http.post("/api/play", json={"key": key, "item_index": entry["next_index"]})
     assert resp.status_code == 200
