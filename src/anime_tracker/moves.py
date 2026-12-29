@@ -204,8 +204,8 @@ def migrate_entry_state(
     ``move_entry_files`` aborts on a destination collision, so a
     pre-existing ``new_key`` record can only be a stale orphan.
 
-    History and finished logs are deliberately NOT migrated: they
-    are historical records (spec §8.12) and are not parameters here.
+    The history and finished logs are not handled here: the move route
+    re-keys them with :func:`tracking.rename_in_log`.
     """
     state.migrate_entry_key(
         {

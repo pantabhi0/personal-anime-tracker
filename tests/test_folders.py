@@ -9,7 +9,7 @@ import shutil
 import pytest
 
 from anime_tracker import app as app_module
-from anime_tracker import folders, metadata, tracking
+from anime_tracker import folders, metadata, moves, tracking
 from anime_tracker.trash import LinuxTrash
 
 
@@ -314,3 +314,40 @@ def test_rename_in_log_keeps_unreadable_lines(tmp_path):
     assert json.loads(first) == {"key": "/c", "name": "c", "title": "c"}
     assert torn == "{torn"
     assert json.loads(other) == {"key": "/b", "name": "a"}
+
+
+@pytest.mark.parametrize("same_drive", [True, False])
+def test_move_in_the_app_keeps_everything(lib, tmp_path, monkeypatch, same_drive):
+    monkeypatch.setattr(moves, "_same_volume", lambda a, b: same_drive)
+    other = tmp_path / "Other"
+    other.mkdir()
+    lib.add_root(other)
+    make_show(lib.root / "Show", 11, 12)
+    lib.mark_all("Show")
+    before = lib.shows()["Show"]
+    reply = lib.post("move", key=before["key"], dest_root=str(other))
+    assert "warning" not in reply
+    after = lib.shows()["Show"]
+    assert after["key"] == reply["key"] != before["key"]
+    assert marks(after) == ALL
+    assert after["finished_at"] == before["finished_at"]
+    finished = lib.http.get("/api/library").get_json()["finished"]
+    assert [f["key"] for f in finished] == [after["key"]]
+    assert lib.post("undo", key=after["key"]) == {"watched": 0}
+
+
+def test_move_in_the_app_warns_when_the_logs_cannot_follow(lib, tmp_path, monkeypatch):
+    other = tmp_path / "Other"
+    other.mkdir()
+    lib.add_root(other)
+    make_show(lib.root / "Show", 11)
+    lib.mark_all("Show")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(tracking, "rename_in_log", fail)
+    key = lib.shows()["Show"]["key"]
+    assert "history" in lib.post("move", key=key, dest_root=str(other))["warning"]
+    show = lib.shows()["Show"]
+    assert (show["favorite"], show["on_hold"]) == (True, True)

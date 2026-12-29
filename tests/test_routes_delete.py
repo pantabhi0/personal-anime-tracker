@@ -541,12 +541,12 @@ RECORDS_WARNING = (
     "episodes."
 )
 DETAILS_WARNING = (
-    "Moved, but the app could not carry over this show's details or favorite."
+    "Moved, but the app could not carry over all of this show's details, marks or history."
 )
 BOTH_WARNING = (
     "Moved, but the app could not update its record of deleted episodes or "
-    "carry over this show's details or favorite. Episode numbers may be wrong, "
-    "so check the list before deleting watched episodes."
+    "carry over all of this show's details, marks or history. Episode numbers may "
+    "be wrong, so check the list before deleting watched episodes."
 )
 
 
