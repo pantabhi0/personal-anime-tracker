@@ -41,8 +41,9 @@ def register(app, services: TrackerServices) -> None:
 
     @bp.get("/api/library")
     def library():
+        found = services.get_entries()  # first: it may carry over state
         view_state = read_view_state(services)
-        entries = [entry_view(services, e, view_state) for e in services.get_entries()]
+        entries = [entry_view(services, e, view_state) for e in found]
         return jsonify(
             {
                 "roots": [

@@ -14,6 +14,7 @@ discovered entry path is a 404, never a filesystem probe.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import subprocess
 import threading
@@ -24,10 +25,11 @@ from typing import Callable
 
 from flask import Flask, current_app, jsonify, request, send_from_directory
 
-from anime_tracker import metadata, paths, settings as settings_mod, tracking
+from anime_tracker import metadata, paths, settings as settings_mod, state, tracking
 from anime_tracker import library as library_mod
 from anime_tracker import trash as trash_mod
 from anime_tracker.deletions import DeletionStore, active_items
+from anime_tracker.folders import FolderIndex
 
 LIBRARY_CACHE_TTL = 2.0
 NAME_MODES = ("folder", "english", "romaji")
@@ -106,6 +108,7 @@ class TrackerServices:
     client: metadata.AniListClient
     trash: trash_mod.LinuxTrash | trash_mod.WindowsTrash
     deletions: DeletionStore
+    folders: FolderIndex
     launcher: Callable = _default_launcher
     settings_error: str | None = None
 
@@ -159,25 +162,66 @@ class TrackerServices:
         with self._cache_lock:
             if self._cache_at and (now - self._cache_at) < LIBRARY_CACHE_TTL:
                 return list(self._cache_entries)
-            records: dict[str, list] = {}
-            for record in self.deletions.records():
-                records.setdefault(record.entry_key, []).append(record)
-            # A folder emptied by deletions must keep its card.
-            keep = frozenset(Path(key) for key in records)
-            entries: list = []
-            for root in self.settings.roots:
-                try:
-                    found = library_mod.discover_entries(root, keep=keep)
-                except OSError:
-                    continue
-                for entry in found:
-                    entry.deleted = active_items(
-                        records.get(tracking.entry_key(entry), []), entry.items
-                    )
-                entries.extend(found)
+            entries = self._scan()
+            if self._follow_renames(entries):
+                entries = self._scan()  # deletion records have new keys
             self._cache_entries = entries
             self._cache_at = now
             return list(entries)
+
+    def _scan(self) -> list:
+        records: dict[str, list] = {}
+        for record in self.deletions.records():
+            records.setdefault(record.entry_key, []).append(record)
+        # A folder emptied by deletions must keep its card.
+        keep = frozenset(Path(key) for key in records)
+        entries: list = []
+        for root in self.settings.roots:
+            try:
+                found = library_mod.discover_entries(root, keep=keep)
+            except OSError:
+                continue
+            for entry in found:
+                entry.deleted = active_items(
+                    records.get(tracking.entry_key(entry), []), entry.items
+                )
+            entries.extend(found)
+        return entries
+
+    def _follow_renames(self, entries: list) -> bool:
+        """Carry over the state of folders renamed outside the app."""
+        if self.delete_lock.locked():
+            return False  # the app is moving a folder, and carries it over itself
+        try:
+            return self.folders.update(entries, self._carry_over_rename)
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Could not save the list of show folders.", exc_info=True
+            )
+            return False
+
+    def _carry_over_rename(self, old_key: str, new_key: str) -> None:
+        """Re-key everything saved about a renamed show, its logs included.
+
+        Damaged files are skipped. An ``OSError`` is raised, and repeating the
+        call then finishes the job.
+        """
+        self.deletions.migrate_entry(old_key, new_key)
+        try:
+            with self.meta_store.lock:  # a background refresh writes the same file
+                state.migrate_entry_key(
+                    {state.META_KEY: self.meta_path}, old_key, new_key, merge=True
+                )
+        except (ValueError, RecursionError):
+            pass  # damaged: the library shows a warning about it
+        tracking.rename_favorite_and_flags(
+            self.favorites_path, self.flags_path, old_key, new_key
+        )
+        for log in (self.history_path, self.finished_path):
+            try:
+                tracking.rename_in_log(log, old_key, new_key)
+            except ValueError:
+                pass  # not text
 
     def entries_by_key(self) -> dict[str, object]:
         return {tracking.entry_key(e): e for e in self.get_entries()}
@@ -469,6 +513,7 @@ def create_app(
         launcher=launcher if launcher is not None else _default_launcher,
         trash=trash if trash is not None else trash_mod.default_trash(),
         deletions=DeletionStore(resolved_data_dir / "deletions.json"),
+        folders=FolderIndex(resolved_data_dir / "folders.json"),
         settings_error=settings_error,
     )
 

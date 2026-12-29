@@ -5,13 +5,14 @@ Progress source of truth is a direct-child ``N.txt`` file in the entry
 folder (see ``library.parse_watched``); this module is the only writer.
 History and finished records are append-only JSONL in the app-data dir
 (via ``state`` helpers), trimmed to a newest tail when they grow past
-~2 MB / ~1 MB. ``entry_key`` (normalized absolute path string) is the
+~2 MB / ~1 MB. Only :func:`rename_in_log` changes a written record. ``entry_key`` (normalized absolute path string) is the
 single identity function shared by history, the finished log,
 favorites, and (in later tasks) the metadata store.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -63,6 +64,11 @@ def _trim_jsonl(path: Path, max_bytes: int) -> None:
         return
     while len(lines) > 1 and sum(len(line.encode("utf-8")) for line in lines) > max_bytes:
         lines = lines[len(lines) // 2:]
+    _write_lines(path, lines)
+
+
+def _write_lines(path: Path, lines: list[str]) -> None:
+    """Atomically replace the text file at *path* with *lines*."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
@@ -79,6 +85,54 @@ def _trim_jsonl(path: Path, max_bytes: int) -> None:
         except OSError:
             pass
         raise
+
+
+def rename_in_log(path: Path, old_key: str, new_key: str) -> None:
+    """Give a renamed show's records in the JSONL log at *path* its new key.
+
+    The folder name saved with them follows. Other lines, unreadable ones
+    included, stay as they are.
+    """
+    path = Path(path)
+    old_name, new_name = Path(old_key).name, Path(new_key).name
+    with _LOCK:
+        if not path.exists():
+            return
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        changed = False
+        for index, line in enumerate(lines):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or record.get("key") != old_key:
+                continue
+            record["key"] = new_key
+            for field in ("name", "title"):
+                if record.get(field) == old_name:
+                    record[field] = new_name
+            lines[index] = json.dumps(record, ensure_ascii=False) + "\n"
+            changed = True
+        if changed:
+            _write_lines(path, lines)
+
+
+def rename_favorite_and_flags(
+    favorites_path: Path, flags_path: Path, old_key: str, new_key: str
+) -> None:
+    """Carry a renamed show's favorite and flags over to *new_key*.
+
+    A damaged file is skipped, without stopping the other one.
+    """
+    for name, path in (
+        (state.FAVORITES_KEY, favorites_path),
+        (state.FLAGS_KEY, flags_path),
+    ):
+        with _LOCK:
+            try:
+                state.migrate_entry_key({name: path}, old_key, new_key, merge=True)
+            except (ValueError, RecursionError):
+                pass  # damaged: the library shows a warning about it
 
 
 def _append_record(path: Path, record: dict, max_bytes: int) -> None:

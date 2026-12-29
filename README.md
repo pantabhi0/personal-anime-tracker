@@ -125,6 +125,14 @@ Everything else (settings, favorites, shows on hold, history, finished log, AniL
 and covers, pinned matches) lives in the OS app-data directory below —
 never inside your library roots, except for `N.txt`.
 
+You can rename a show folder in your file manager, or move it to another
+library folder on the same drive: the app recognizes it, and its details,
+favorite, on-hold and finished marks, pin and history follow. The app must have
+seen the folder under its old name first. If it cannot tell which folder is
+which (two identical copies, for example), it leaves the marks alone. A renamed
+folder keeps its AniList match; use **More → Refresh details** to match it again
+by its new name.
+
 ## Watching, on hold, and missing episodes
 
 - **Watching** lists shows you have started that have an episode ready to
