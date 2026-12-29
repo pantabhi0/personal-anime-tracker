@@ -544,6 +544,9 @@ def _show(tmp_path, *names, watched=0, deleted=()):
     (["S01E01-E02.mkv", "S01E03E04.mkv", "S01E05.mkv"], 0, None, []),
     (["S - 01.mkv", "S - 02.mkv", "OVA/S - 05.mkv"], 0, None, []),
     ([], 0, 12, []),
+    (["S01E01.mkv", "S01E03.mkv", "S02E01.mkv", "S02E03.mkv"], 0, None, [2, 5]),
+    (["S01E01.mkv", "S01E02.mkv", "S02E01.mkv", "S02E02.mkv"], 2, None, []),
+    (["S02E01.mkv", "S02E02.mkv", "Season 1/01.mkv", "Season 1/02.mkv"], 0, 12, []),
 ])
 def test_missing_episodes(tmp_path, names, watched, total, missing):
     assert library.missing_episodes(_show(tmp_path, *names, watched=watched), total) == missing
@@ -552,3 +555,52 @@ def test_missing_episodes(tmp_path, names, watched, total, missing):
 def test_episodes_deleted_by_the_app_are_not_missing(tmp_path):
     show = _show(tmp_path, "S - 01.mkv", "S - 04.mkv", deleted=["S - 02.mkv"])
     assert library.missing_episodes(show, None) == [3]
+
+
+# ---------------------------------------------------------------- several seasons
+
+S1 = [f"Show S01E0{n}.mkv" for n in (1, 2, 3)]
+S2 = [f"Show S02E0{n}.mkv" for n in (1, 2, 3)]
+
+
+@pytest.mark.parametrize("names,numbers", [
+    (S1 + S2, [1, 2, 3, 4, 5, 6]),
+    (S1 + ["Show S2 - 01.mkv", "Show 3rd Season - 01.mkv"], [1, 2, 3, 4, 5]),
+    (["01.mkv", "02.mkv", "Season 2/01.mkv", "Season 2/CD1/02.mkv"], [1, 2, 3, 4]),
+    (["Season 1/01.mkv", "Season 2/01.mkv", "Season 10/01.mkv"], [1, 2, 3]),
+    # One season keeps its own numbers, as saved progress uses them.
+    (S2, [1, 2, 3]),
+    (["Movie.mkv", "Season 1/01.mkv", "Season 1/02.mkv"], [1, 1, 2]),
+    (["Movie.mkv", "Show S02E00.mkv", "Show S02E01.mkv"], [3, 0, 1]),
+    # So do seasons that are already numbered on.
+    (["S01E01.mkv", "S01E12.mkv", "S02E13.mkv", "S03E01.mkv"], [1, 12, 13, 14]),
+    (["Show The Final Season 01.mkv", "Show The Final Season 02.mkv"], [1, 2]),
+    (["Show Final Season - 01.mkv", "Show Final Season - 02.mkv"], [1, 2]),
+    # Gaps, files of several episodes, episode 0 and resolutions.
+    (["S01E01.mkv", "S01E04.mkv", "S02E01.mkv"], [1, 4, 5]),
+    (["S01E01-E02.mkv", "S02E01.mkv"], [1, 3]),
+    (["S01E01.mkv", "S02E00.mkv", "S02E01.mkv"], [1, 2, 3]),
+    (["S01E01-1080p.mkv", "S02E01.mkv"], [1, 2]),
+    # Files without a number take the place they have in the order.
+    (["A.mkv", "B.mkv", "Season 2/01.mkv", "Season 2/C.mkv"], [1, 2, 3, 4]),
+    # Specials and extras are not part of any season.
+    (S1 + ["Show S00E02.mkv", "OVA/01.mkv"] + S2, [1, 2, 3, 2, 1, 4, 5, 6]),
+])
+def test_later_seasons_are_numbered_on(tmp_path, names, numbers):
+    assert _show(tmp_path, *names).numbers == numbers
+
+
+def test_deleted_season_keeps_later_seasons_numbered_on(tmp_path):
+    assert _show(tmp_path, *S2, deleted=S1).numbers == [4, 5, 6]
+
+
+def test_season_of_the_show_folder_applies_to_its_files(tmp_path):
+    entry = _show(tmp_path / "Show S2", "01.mkv", "Season 1/01.mkv")
+    assert entry.numbers == [2, 1]
+
+
+def test_seasons_in_one_folder_are_listed_in_order(lib_root, make_files):
+    special = "Show S00E01.mkv"
+    make_files(lib_root, *(f"Show/{n}" for n in (*S2, special, *S1)))
+    items = collect_entry_items(lib_root / "Show")
+    assert [i.label for i in items] == [*S1, *S2, special]

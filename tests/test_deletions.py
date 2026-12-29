@@ -206,6 +206,18 @@ def test_seasons_sharing_a_folder_each_count(tmp_path):
     check()
 
 
+def test_new_season_does_not_replace_a_deleted_one(tmp_path):
+    first = [f"Show S01E0{n}.mkv" for n in (1, 2, 3)]
+    second = [f"Show S02E0{n}.mkv" for n in (1, 2, 3)]
+    show = Show(tmp_path / "Show", *first)
+    show.delete(*first)
+    show.add(*second)
+    assert show.known() == 6
+    assert [show.number_of(name) for name in second] == [4, 5, 6]
+    show.add("Show - 03 [v2].mkv")  # season 1 again, under another name
+    assert show.known() == 6
+
+
 def test_renamed_redownloads_of_an_episode_count_once(tmp_path):
     show = Show(tmp_path / "Show", "a - 05.mkv")
     show.delete("a - 05.mkv")

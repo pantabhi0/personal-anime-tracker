@@ -921,7 +921,7 @@
             '<div class="stepper" role="group" aria-label="Watched episodes">' +
               '<button type="button" id="watch-minus" class="icon-btn" aria-label="One less watched"' + (show.watched <= 0 ? " disabled" : "") + ">" + icon("minus") + "</button>" +
               '<input type="number" id="watch-set-input" min="0" value="' + esc(show.watched) + '" aria-label="Watched count">' +
-              "<span>of " + esc(p.total || "?") + " watched</span>" +
+              "<span>of " + esc(p.total ? lastEpisode(show) : "?") + " watched</span>" +
               '<button type="button" id="watch-plus" class="icon-btn" aria-label="One more watched">' + icon("plus") + "</button>" +
               '<button type="button" id="watch-undo" class="icon-btn" aria-label="Undo last progress change" title="Undo last progress change (u)">' + icon("undo") + "</button>" +
             "</div>" +
@@ -1203,7 +1203,7 @@
         head = '<div class="delete-group">' + esc(item.group) + "</div>";
         lastGroup = item.group;
       }
-      var unsure = mode === "watched" && item.group !== ".";
+      var unsure = mode === "watched" && (item.group !== "." || item.special);
       return head + '<label class="delete-row">' +
         '<input type="checkbox" data-i="' + i + '"' + (unsure ? "" : " checked") + ">" +
         '<span class="d-name">' + esc(item.label) +
