@@ -70,6 +70,7 @@ def register(app, services: TrackerServices) -> None:
                 "size": item.size,
                 "episode": item.episode,
                 "number": numbers[i],
+                "special": item.season == 0,
                 "deletable": delete_refusal(entry, item) is None,
             }
             for i, item in enumerate(entry.items)

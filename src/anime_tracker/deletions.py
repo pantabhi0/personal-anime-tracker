@@ -71,16 +71,30 @@ def new_record(
     )
 
 
-def _retire(
-    active: list[DeletionRecord], label: str, group: str, episode: int | None
-) -> None:
-    """Retire the newest record that a file of this episode stands in for."""
-    if episode is None:
+def _item(record: DeletionRecord) -> PlayableItem:
+    return PlayableItem(
+        path=Path(record.original_path),
+        kind=record.kind,
+        group=record.group,
+        label=record.label,
+        size=record.size,
+        episode=record.episode,
+    )
+
+
+def _episode_key(item: PlayableItem) -> tuple:
+    season = item.season
+    return (item.group, 1 if season is None else season, item.episode)
+
+
+def _retire(active: list[DeletionRecord], item: PlayableItem) -> None:
+    """Retire the newest record that *item*, a file of its episode, replaces."""
+    if item.episode is None:
         return
     for index in range(len(active) - 1, -1, -1):
         record = active[index]
-        if (record.group, record.episode) == (group, episode) and (
-            label not in record.siblings
+        if item.label not in record.siblings and (
+            _episode_key(_item(record)) == _episode_key(item)
         ):
             del active[index]
             return
@@ -102,7 +116,7 @@ def active_items(
 
     The records are replayed oldest first. Each deleted file, then each
     file on disk, retires at most one earlier record: the one with its
-    path, else the newest of its episode (same group) that did not see
+    path, else the newest of its episode (same group and season) that did not see
     it on disk. So a re-download or a repeated deletion counts once,
     while different files sharing an episode number each count. A record
     whose file is back never counts.
@@ -110,21 +124,14 @@ def active_items(
     active: list[DeletionRecord] = []
     for record in sorted(records, key=lambda r: r.deleted_at):
         if not _retire_path(active, record.original_path):
-            _retire(active, record.label, record.group, record.episode)
+            _retire(active, _item(record))
         active.append(record)
     # Every path match comes first, so no file takes another's record.
     unmatched = [item for item in items if not _retire_path(active, str(item.path))]
     for item in unmatched:
-        _retire(active, item.label, item.group, item.episode)
+        _retire(active, item)
     return [
-        PlayableItem(
-            path=Path(record.original_path),
-            kind=record.kind,
-            group=record.group,
-            label=record.label,
-            size=record.size,
-            episode=record.episode,
-        )
+        _item(record)
         for record in active
         if not os.path.lexists(record.original_path)
     ]

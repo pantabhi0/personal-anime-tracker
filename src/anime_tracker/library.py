@@ -9,10 +9,13 @@ contents, never as separate entries. The root itself is never an entry.
 
 Items under an entry follow one recursive total order: a directory's
 direct items (video files plus any disc folders directly inside it) come
-first, sorted by parsed episode number then natural-sort name; child
+first, sorted by season, parsed episode number, then natural-sort name; child
 directories follow in name order, depth-first, applying the same rule.
 A disc folder emits exactly one ``kind="disc"`` item and is never
 descended into, so ``.m2ts`` streams are never listed as items.
+
+When an entry holds several seasons, the later ones are numbered on from
+the one before (see :func:`number_items`), so one count covers them all.
 
 Deleted items (see ``deletions``) still count towards an entry's
 numbering; the Windows Recycle Bin is never searched.
@@ -64,6 +67,21 @@ class PlayableItem:
     label: str
     size: int
     episode: int | None
+
+    @property
+    def season(self) -> int | None:
+        """The season this belongs to; 0 for specials, None when not known.
+
+        Read from the file name, else from the closest folder that names one.
+        A file directly in the show folder is otherwise of season 1.
+        """
+        stem = Path(self.label).stem
+        folders = [self.path.parent.name] if self.group == "." else self.group.split("/")
+        for text in (stem, *reversed(folders)):
+            match = _SEASON_RE.search(text)
+            if match:
+                return int(next(filter(None, match.groups())))
+        return 1 if self.group == "." else None
 
 
 @dataclass
@@ -140,7 +158,10 @@ def _list_dir(path: Path) -> list[Path]:
 
 
 def _sort_key(item: PlayableItem):
-    return (item.episode is None, item.episode if item.episode is not None else 0,
+    season = item.season
+    # Specials (season 0) follow the numbered seasons.
+    return (item.episode is None, not season, season or 0,
+            item.episode if item.episode is not None else 0,
             _natural_key(item.label), item.label)
 
 
@@ -155,6 +176,13 @@ _EP_PREFIX_RE = re.compile(
 _DASH_NUMBER_RE = re.compile(r" - (\d{1,4})(?=\s*(?:-|$|\[|\())")
 _LEADING_NUMBER_RE = re.compile(
     r"^\s*(?:\[[^\]]*\]\s*[-_. ]*)?(\d{1,4})(?=[\s\-_.(\[]|$)"
+)
+# "S02", "S02E03", "Season 2" and "2nd Season". Not "Final Season - 05",
+# where the number is the episode.
+_SEASON_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:s(\d{1,2})(?=e\d|[^a-z0-9]|$)"
+    r"|season[ ._]*(\d{1,2})(?![a-z0-9])"
+    r"|(\d{1,2})(?:st|nd|rd|th)[ ._-]+season(?![a-z]))"
 )
 _TRAILING_NUMBER_RE = re.compile(r"[\s\-_.](\d{1,4})\s*$")
 
@@ -196,15 +224,49 @@ def _library_key(item: PlayableItem):
 
 def number_items(items: list[PlayableItem], deleted: list[PlayableItem]) -> list[int]:
     """The number of each of *items*: its parsed episode, else its 1-based
-    position among *items* and *deleted* together in library order."""
-    merged = sorted(
-        enumerate([*items, *deleted]), key=lambda pair: _library_key(pair[1])
-    )
-    position = {index: place for place, (index, _) in enumerate(merged, start=1)}
+    position among *items* and *deleted* together in library order.
+
+    Episodes of a later season are numbered on from the season before, unless
+    their file names already do that. Specials and extras are not.
+    """
+    merged = sorted([*items, *deleted], key=_library_key)
+    position = {id(item): place for place, item in enumerate(merged, start=1)}
+    shifts = _season_shifts(merged)
     return [
-        item.episode if item.episode is not None else position[index]
-        for index, item in enumerate(items)
+        position[id(item)]
+        if item.episode is None
+        else item.episode + shifts.get(item.season, 0)
+        for item in items
     ]
+
+
+def _season_shifts(merged: list[PlayableItem]) -> dict[int, int]:
+    """What to add to the episodes of each season; *merged* is all items of
+    an entry in library order."""
+    seasons: dict[int, list[tuple[int, PlayableItem]]] = {}
+    unnumbered = []  # positions, which are the numbers of these items
+    for place, item in enumerate(merged, start=1):
+        season = item.season
+        if season:
+            seasons.setdefault(season, []).append((place, item))
+        if item.episode is None:
+            unnumbered.append(place)
+    shifts: dict[int, int] = {}
+    end = 0  # the highest number so far
+    for season in sorted(seasons):
+        numbered = [(p, i) for p, i in seasons[season] if i.episode is not None]
+        if not numbered:
+            continue
+        shift = 0
+        if season != min(seasons):
+            start = min(place for place, _ in numbered)
+            before = max([end, *(place for place in unnumbered if place < start)])
+            lowest = min(item.episode for _, item in numbered)
+            if before and lowest <= before:
+                shift = before + (lowest == 0)  # an episode 0 needs a number too
+        shifts[season] = shift
+        end = max(end, *(shift + _last_held(item) for _, item in numbered))
+    return shifts
 
 
 # "01-02", "E01-E02" and "S01E01E02": one file holding several episodes.
@@ -225,6 +287,12 @@ def _episodes_held(item: PlayableItem) -> set[int]:
     return held
 
 
+def _last_held(item: PlayableItem) -> int:
+    held = _episodes_held(item)
+    # A longer span is something else, such as a resolution.
+    return max(held) if len(held) <= _MAX_MISSING else item.episode
+
+
 def missing_episodes(entry: Entry, total: int | None) -> list[int]:
     """Unwatched episodes missing below the highest one on disk.
 
@@ -233,12 +301,19 @@ def missing_episodes(entry: Entry, total: int | None) -> list[int]:
     missing. Those before the first file count only when *total* shows that
     the numbering starts at 1, not where an earlier season ended.
     """
-    items = [i for i in (*entry.items, *entry.deleted) if i.group == "."]
-    if not items or any(i.episode is None or i.kind != "file" for i in items):
+    everything = [*entry.items, *entry.deleted]
+    items = [
+        (item, number)
+        for item, number in zip(everything, number_items(everything, []))
+        if item.group == "."
+    ]
+    if not items or any(i.episode is None or i.kind != "file" for i, _ in items):
         return []
-    held = set().union(*(_episodes_held(i) for i in items))
-    highest = max(i.episode for i in items)
-    first = 1 if total is not None and highest <= total else min(held)
+    held = {n + number - i.episode for i, number in items for n in _episodes_held(i)}
+    highest = max(number for _, number in items)
+    # An earlier season in a subfolder has the numbers before a shifted one.
+    from_one = any(number == i.episode for i, number in items)
+    first = 1 if from_one and total is not None and highest <= total else min(held)
     missing = [n for n in range(max(first, entry.watched + 1), highest) if n not in held]
     return missing if len(missing) <= _MAX_MISSING else []
 

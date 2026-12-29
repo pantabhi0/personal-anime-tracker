@@ -922,3 +922,24 @@ def test_symlinked_episode_counts_the_link_only(library, root, tmp_path):
     assert trash_of(http) == {"count": 1, "size": record.copy.size}
     assert empty(http) == {"removed": 1, "freed": record.copy.size, "left": []}
     assert target.read_bytes() == b"x" * 1000
+
+
+@pytest.mark.parametrize("second", ["Show/Show S02E0{}.mkv", "Show/Season 2/0{}.mkv"])
+def test_next_season_is_unwatched_after_the_first(library, second):
+    first = [f"Show/Show S01E0{n}.mkv" for n in (1, 2, 3)]
+    http, key = library(*first, *(second.format(n) for n in (1, 2, 3)))
+    watch(http, key, 3)
+    show = show_of(http, key)
+    assert (show["watched"], show["next_on_disk"], show["next_index"]) == (3, 4, 3)
+    # What "Delete watched" offers.
+    offered = [i["label"] for i in show["items"] if i["number"] <= show["watched"]]
+    assert offered == ["Show S01E01.mkv", "Show S01E02.mkv", "Show S01E03.mkv"]
+    delete_labels(http, key, *offered)
+    show = show_of(http, key)
+    assert (show["next_on_disk"], show["next_index"]) == (4, 0)
+    assert [i["number"] for i in show["items"]] == [4, 5, 6]
+
+
+def test_specials_are_marked(library):
+    http, key = library("Show/Show S01E01.mkv", "Show/Show S00E01.mkv")
+    assert [i["special"] for i in show_of(http, key)["items"]] == [False, True]

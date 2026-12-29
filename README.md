@@ -116,13 +116,20 @@ Rules worth knowing:
 - Items under an entry are ordered deterministically (episode number, then
   name; nested folders grouped in the same order), so counts and playback
   order are stable.
+- **Several seasons in one show folder** are numbered as one run: after a
+  three-episode season 1, `S02E01` is episode 4. The season is read from the
+  file or folder name (`S02E01`, `S2 - 01`, `Season 2`, `2nd Season`). Files
+  that already continue the numbering keep their numbers, and so do specials
+  (`S00`) and extras.
 
 ## Progress: `N.txt`
 
 Each entry folder holds a small text file, `N.txt`, containing the number
 of episodes watched. It is the progress source of truth — the app reads it
 when browsing and rewrites it when you mark episodes watched, set a count,
-or undo. Copy or move a show folder and its progress travels with it.
+or undo. In a folder with several seasons it counts from the first season on.
+If you remove an earlier season outside the app, lower the count by its
+episodes; episodes deleted in the app still count. Copy or move a show folder and its progress travels with it.
 
 Everything else (settings, favorites, shows on hold, history, finished log, AniList cache
 and covers, pinned matches) lives in the OS app-data directory below —
@@ -147,8 +154,8 @@ On a show's page you can move episodes to the trash in three ways:
 
 - **Delete** on a row: that one item.
 - **Delete selected**: the rows you have ticked.
-- **Delete watched**: everything up to your watched count. Items in
-  subfolders (OVAs, for example) start unticked, so check them first.
+- **Delete watched**: everything up to your watched count. Specials
+  (`S00`) and items in subfolders (OVAs, for example) start unticked, so check them first.
 
 Each one first shows the file list and total size. Your watched count does
 not change. Subtitle files are left where they are. A Blu-ray disc is deleted
