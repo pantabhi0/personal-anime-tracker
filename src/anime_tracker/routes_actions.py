@@ -32,12 +32,12 @@ _RECORDS_NOT_MOVED = (
     "episodes."
 )
 _DETAILS_NOT_MOVED = (
-    "Moved, but the app could not carry over this show's details or favorite."
+    "Moved, but the app could not carry over all of this show's details, marks or history."
 )
 _NEITHER_MOVED = (
     "Moved, but the app could not update its record of deleted episodes or "
-    "carry over this show's details or favorite. Episode numbers may be wrong, "
-    "so check the list before deleting watched episodes."
+    "carry over all of this show's details, marks or history. Episode numbers may "
+    "be wrong, so check the list before deleting watched episodes."
 )
 
 
@@ -256,6 +256,14 @@ def register(app, services: TrackerServices) -> None:
                 app.logger.warning(
                     "Could not carry over details after a move.", exc_info=True
                 )
+            for log in (services.history_path, services.finished_path):
+                try:
+                    tracking.rename_in_log(log, old_key, new_key)
+                except _STATE_ERRORS:
+                    details_failed = True
+                    app.logger.warning(
+                        "Could not carry over a log after a move.", exc_info=True
+                    )
         finally:
             services.invalidate()
         if records_failed and details_failed:

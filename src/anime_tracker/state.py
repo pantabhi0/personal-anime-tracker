@@ -94,7 +94,9 @@ def read_jsonl(path: Path) -> list[dict]:
     return records
 
 
-def migrate_entry_key(paths: dict[str, Path], old_key: str, new_key: str) -> None:
+def migrate_entry_key(
+    paths: dict[str, Path], old_key: str, new_key: str, *, merge: bool = False
+) -> None:
     """Rename an entry key across state files (used after folder moves).
 
     ``paths`` maps logical names to files; recognised keys:
@@ -114,6 +116,9 @@ def migrate_entry_key(paths: dict[str, Path], old_key: str, new_key: str) -> Non
     is intended — ``moves.move_entry_files`` aborts on destination
     collisions upstream, so in the move flow a pre-existing
     ``new_key`` record can only be a stale orphan.
+
+    With *merge*, what the user set under ``new_key`` survives: its flags
+    are added to the moved ones, and its pin wins over an unpinned record.
     """
     if old_key == new_key:
         return
@@ -124,7 +129,13 @@ def migrate_entry_key(paths: dict[str, Path], old_key: str, new_key: str) -> Non
             continue
         data = read_json(Path(dict_path), None)
         if isinstance(data, dict) and old_key in data:
-            data[new_key] = data.pop(old_key)
+            moved, existing = data.pop(old_key), data.get(new_key)
+            if merge and isinstance(moved, dict) and isinstance(existing, dict):
+                if name == FLAGS_KEY:
+                    moved = {**moved, **existing}
+                elif existing.get("pinned_id") and not moved.get("pinned_id"):
+                    moved = existing
+            data[new_key] = moved
             atomic_write_json(Path(dict_path), data)
 
     fav_path = paths.get(FAVORITES_KEY)

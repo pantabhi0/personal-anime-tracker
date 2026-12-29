@@ -330,7 +330,7 @@ def test_migrate_entry_state_moves_meta_and_favorites_only(tmp_path):
     assert old_key not in meta
     assert meta["unrelated"] == {"pinned_id": 7}
     assert tracking.load_favorites(fav_path) == {new_key, "unrelated"}
-    # History/finished logs are historical records: intentionally untouched.
+    # The logs are not this function's job: tracking.rename_in_log does them.
     assert history_path.read_bytes() == history_bytes
     assert finished_path.read_bytes() == finished_bytes
 
