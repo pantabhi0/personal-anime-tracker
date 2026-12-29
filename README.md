@@ -77,6 +77,9 @@ with `--port <free port>`.
 > otherwise make it reachable from other machines: anyone who could reach
 > it could change your progress and settings, move your folders, and delete
 > your episodes.
+>
+> Other web pages open in your browser can't change anything either: the app
+> only accepts changes sent from its own page.
 
 ## First-run setup
 

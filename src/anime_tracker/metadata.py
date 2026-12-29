@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
@@ -588,9 +589,41 @@ def cover_path(covers_dir: Path, anilist_id: int | None) -> Path | None:
     return None
 
 
+def _is_anilist_cover_url(url) -> bool:
+    """True for an https address on ``anilist.co`` or one of its subdomains.
+
+    Covers currently come from ``s4.anilist.co``; accepting its siblings
+    keeps them working if AniList moves to another numbered server.
+    """
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    return parts.scheme == "https" and (
+        host == "anilist.co" or host.endswith(".anilist.co")
+    )
+
+
+class _CoverRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects that lead away from AniList."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_anilist_cover_url(newurl):
+            raise urllib.error.HTTPError(
+                newurl, code, "Cover redirected away from AniList", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_cover_opener = urllib.request.build_opener(_CoverRedirectHandler)
+
+
 def _default_opener(url: str, timeout: float = 10.0) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "anime-tracker/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _cover_opener.open(req, timeout=timeout) as resp:
         return resp.read(4 * 1024 * 1024 + 1)
 
 
@@ -734,13 +767,16 @@ class MetaStore:
         """Download ``cover_url`` to ``covers_dir/<id>.jpg`` (temp+rename).
 
         No-op (True) when a non-empty cover already exists. False on any
-        failure or when there is nothing to download.
+        failure, when there is nothing to download, or when the address
+        is not AniList's.
         """
         if entry_meta is None or not getattr(entry_meta, "cover_url", None):
             return False
         existing = cover_path(self.covers_dir, entry_meta.anilist_id)
         if existing is not None:
             return True
+        if not _is_anilist_cover_url(entry_meta.cover_url):
+            return False
         try:
             data = self._opener(entry_meta.cover_url, timeout=10.0)
         except TypeError:
