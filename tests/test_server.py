@@ -1190,6 +1190,54 @@ def test_loopback_hosts_allowed(client, host):
     assert resp.status_code == 200, host
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "https://evil.example.com"},
+        {"Origin": "http://localhost:3000"},  # another app on this computer
+        {"Origin": "https://localhost"},
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+    ],
+)
+def test_change_request_from_another_page_rejected(library_client, headers):
+    http, _fake, key = library_client
+    resp = http.post("/api/watched", json={"key": key, "count": 1}, headers=headers)
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]
+    assert http.get("/api/library").get_json()["entries"][0]["watched"] == 0
+
+
+def test_settings_change_from_another_page_rejected(client):
+    http, _fake = client
+    resp = http.put(
+        "/api/settings", json={}, headers={"Origin": "https://evil.example.com"}
+    )
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1:8765", "[::1]:8765"])
+def test_change_request_from_own_page_allowed(library_client, host):
+    http, _fake, key = library_client
+    resp = http.post(
+        "/api/watched",
+        json={"key": key, "count": 1},
+        headers={
+            "Host": host,
+            "Origin": f"http://{host}",
+            "Sec-Fetch-Site": "same-origin",
+        },
+    )
+    assert resp.status_code == 200, resp.get_json()
+
+
+def test_link_from_another_page_still_opens_app(client):
+    http, _fake = client
+    resp = http.get("/", headers={"Sec-Fetch-Site": "cross-site"})
+    assert resp.status_code == 200
+
+
 def test_corrupt_finished_jsonl_still_serves_library(library_client):
     http, _fake, _key = library_client
     services = _services(http)

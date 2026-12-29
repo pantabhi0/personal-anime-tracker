@@ -73,6 +73,23 @@ def _is_loopback_host(host: str | None) -> bool:
     return hostname in _LOOPBACK_HOSTS
 
 
+def _is_foreign_request() -> bool:
+    """True when a browser says the request came from another page.
+
+    Browsers attach ``Origin`` and/or ``Sec-Fetch-Site`` to every
+    cross-origin change request and pages cannot forge them. Requests
+    with neither come from non-browser tools (scripts, curl), which a
+    web page cannot use, so they stay allowed.
+    """
+    origin = request.headers.get("Origin")
+    if origin is not None and origin.lower() != request.host_url.rstrip("/").lower():
+        return True
+    return request.headers.get("Sec-Fetch-Site", "same-origin") not in (
+        "same-origin",
+        "none",
+    )
+
+
 def error_response(message: str, status: int):
     return jsonify({"error": str(message)}), status
 
@@ -484,6 +501,15 @@ def create_app(
         # before routing, so every route incl. / and /covers is covered.
         if not _is_loopback_host(request.host):
             return error_response("Invalid host.", 403)
+        return None
+
+    @app.before_request
+    def _require_own_page_for_changes():
+        # CSRF guard: any site open in the browser can send requests to
+        # the loopback port, so only the app's own page may change things.
+        # Reads stay open so links to the app keep working.
+        if request.method not in ("GET", "HEAD", "OPTIONS") and _is_foreign_request():
+            return error_response("This request came from another page.", 403)
         return None
 
     @app.errorhandler(404)

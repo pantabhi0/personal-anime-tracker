@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,8 @@ import pytest
 from anime_tracker import metadata, titles
 from anime_tracker.library import Entry
 from anime_tracker.settings import Root
+
+COVER_URL = "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/21.jpg"
 
 
 def make_entry(name: str, parent: str = "Completed") -> Entry:
@@ -21,7 +25,7 @@ def make_entry(name: str, parent: str = "Completed") -> Entry:
 def media_dict(mid=21, romaji="One Piece", english="One Piece", native="ONE PIECE",
                synonyms=("OP",), score=87, year=1999, status="RELEASING",
                episodes=1100, next_airing_at=1700000000, genres=("Action", "Adventure"),
-               description="Pirates.", cover_url="https://img.example/21.jpg",
+               description="Pirates.", cover_url=COVER_URL,
                fmt="TV", include_next=True):
     d = {
         "id": mid,
@@ -134,7 +138,7 @@ def test_fetch_by_id_maps_fields():
     assert entry.year == 1999
     assert entry.total_episodes == 1100
     assert entry.next_airing_at == 1700000000
-    assert entry.cover_url == "https://img.example/21.jpg"
+    assert entry.cover_url == COVER_URL
     assert client.last_error == ""
     assert "21" not in transport.calls[0][1]["query"]  # id passed as variable, not interpolated
 
@@ -383,7 +387,7 @@ def test_cover_download_and_no_op(tmp_path):
 
     store = metadata.MetaStore(tmp_path / "meta.json", tmp_path / "covers", opener=opener)
     entry = _entry_obj(21, "One Piece")
-    entry.cover_url = "https://img.example/21.jpg"
+    entry.cover_url = COVER_URL
     assert store.ensure_cover(entry) is True
     p = metadata.cover_path(tmp_path / "covers", 21)
     assert p is not None and p.read_bytes().startswith(b"\xff\xd8")
@@ -393,11 +397,56 @@ def test_cover_download_and_no_op(tmp_path):
     assert metadata.cover_path(tmp_path / "covers", None) is None
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://img.example/21.jpg",
+        "http://s4.anilist.co/21.jpg",
+        "http://127.0.0.1:8080/21.jpg",
+        "file:///etc/passwd",
+        "https://anilist.co.evil.example/21.jpg",
+        "https://evilanilist.co/21.jpg",
+        "https://s4.anilist.co@evil.example/21.jpg",
+        "https://[broken/21.jpg",
+        12345,
+    ],
+)
+def test_cover_from_other_address_is_not_downloaded(tmp_path, url):
+    calls = []
+
+    def opener(url, timeout=10):
+        calls.append(url)
+        return b"jpeg"
+
+    store = metadata.MetaStore(tmp_path / "meta.json", tmp_path / "covers", opener=opener)
+    entry = _entry_obj(21, "One Piece"); entry.cover_url = url
+    assert store.ensure_cover(entry) is False
+    assert calls == []
+
+
+def _redirect_cover(location):
+    """What the cover downloader does when AniList redirects to *location*."""
+    req = urllib.request.Request(COVER_URL)
+    return metadata._CoverRedirectHandler().redirect_request(
+        req, io.BytesIO(), 302, "Found", {}, location
+    )
+
+
+def test_cover_redirect_to_other_address_is_refused():
+    with pytest.raises(urllib.error.HTTPError):
+        _redirect_cover("http://127.0.0.1:8080/21.jpg")
+
+
+def test_cover_redirect_within_anilist_is_followed():
+    url = "https://s5.anilist.co/21.jpg"
+    assert _redirect_cover(url).full_url == url
+
+
 def test_cover_failure_is_false_and_no_file(tmp_path):
     def opener(url, timeout=10):
         raise RuntimeError("nope")
     store = metadata.MetaStore(tmp_path / "meta.json", tmp_path / "covers", opener=opener)
-    entry = _entry_obj(21, "One Piece"); entry.cover_url = "https://img.example/21.jpg"
+    entry = _entry_obj(21, "One Piece"); entry.cover_url = COVER_URL
     assert store.ensure_cover(entry) is False
     assert metadata.cover_path(tmp_path / "covers", 21) is None
     entry2 = _entry_obj(22, "X"); entry2.cover_url = None
@@ -482,7 +531,7 @@ def test_ensure_cover_fs_failure_returns_false(tmp_path):
     blocker = tmp_path / "blocker"; blocker.write_text("x")
     store = metadata.MetaStore(tmp_path / "meta.json", blocker / "covers",
                                opener=lambda url, timeout=10: b"jpeg")
-    entry = _entry_obj(21, "One Piece"); entry.cover_url = "https://img.example/21.jpg"
+    entry = _entry_obj(21, "One Piece"); entry.cover_url = COVER_URL
     assert store.ensure_cover(entry) is False
 
 
