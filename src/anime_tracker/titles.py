@@ -13,6 +13,8 @@ import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from anime_tracker.library import is_season_folder
+
 if TYPE_CHECKING:
     from anime_tracker.library import Entry
 
@@ -231,13 +233,14 @@ def restores_apostrophe(title: str, name: str) -> bool:
 
 def title_candidates(entry: "Entry") -> list[str]:
     """Search strings for *entry*: cleaned folder name, cleaned parent
-    folder name, plus season-suffixed variants, de-duplicated."""
+    folder name, plus season-suffixed variants, de-duplicated. A season
+    folder such as ``Fall 2024`` is not a title, so that parent is skipped."""
     names = [getattr(entry, "name", None) or Path(entry.path).name]
     try:
         parent_name = Path(entry.path).parent.name
     except Exception:
         parent_name = ""
-    if parent_name:
+    if parent_name and not is_season_folder(parent_name):
         names.append(parent_name)
 
     out: list[str] = []

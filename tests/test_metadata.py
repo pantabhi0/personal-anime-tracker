@@ -113,13 +113,21 @@ def test_normalize_title_strips_diacritics_and_punctuation():
 
 
 def test_title_candidates_include_parent_and_season_variants():
-    entry = make_entry("Spy x Family Season 2", parent="Spring 2024")
+    entry = make_entry("Spy x Family Season 2", parent="Spy Shows")
     cands = titles.title_candidates(entry)
     assert "Spy x Family" in cands
-    assert "Spring" in cands  # parent basename, year stripped
+    assert "Spy Shows" in cands  # parent basename
     assert any(str(c).rstrip().endswith("2") for c in cands)
     # de-duplicated
     assert len(cands) == len(set(cands))
+
+
+@pytest.mark.parametrize("name, parent, expected", [
+    ("Frieren", "Fall 2024", ["Frieren"]),
+    ("Season 1", "Fall 2024", []),
+])
+def test_title_candidates_ignore_season_folder_parent(name, parent, expected):
+    assert titles.title_candidates(make_entry(name, parent=parent)) == expected
 
 
 # ---------------------------------------------------------------- AniListClient
