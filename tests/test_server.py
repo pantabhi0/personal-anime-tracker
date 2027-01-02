@@ -1603,3 +1603,16 @@ def test_sort_later_sorts_loose_shows_and_names_failures(later, make_files):
     assert (root / "Fall 2024" / "B" / "B - 01.mkv").is_file()
     for untouched in ("C", "No Details", "Maybe/E"):
         assert (root / untouched).is_dir()
+
+
+@pytest.mark.parametrize("season, status", [(None, 400), ("FALL", 200)])
+def test_move_season_named_show_to_later_stays_listed(later, completed_root, make_files, season, status):
+    http, _key, root = later
+    make_files(completed_root, "Fall 2024/x - 01.mkv")
+    _save_details(http, completed_root / "Fall 2024", season=season)
+    _services(http).invalidate()
+    key = tracking.entry_key(completed_root / "Fall 2024")
+
+    assert http.post("/api/move", json={"key": key, "dest_root": str(root)}).status_code == status
+    entries = http.get("/api/library").get_json()["entries"]
+    assert "Fall 2024" in [e["name"] for e in entries]

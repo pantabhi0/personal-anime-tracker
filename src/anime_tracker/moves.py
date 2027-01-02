@@ -197,11 +197,17 @@ def move_into_season(entry_path: Path, root: Path, season: str | None) -> Path:
 
     An existing folder of that name in any letter case is reused. With no
     season the entry goes directly into *root*. Raises :class:`MoveError`
-    as :func:`move_entry_files` does; a season folder made for a failed
-    move is removed again.
+    as :func:`move_entry_files` does, and for a seasonless entry named like
+    a season folder; a season folder made for a failed move is removed again.
     """
     root = Path(root)
     if season is None:
+        name = Path(entry_path).name
+        if is_season_folder(name):
+            raise MoveError(
+                f"“{name}” is named like a season folder, so the app would stop listing "
+                "it as a show in Later. Rename the folder first, then move it."
+            )
         return move_entry_files(entry_path, root)
     created = False
     try:

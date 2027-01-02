@@ -456,3 +456,17 @@ def test_remove_empty_season_folder_is_careful(later):
         moves.remove_empty_season_folder(folder, later)  # never raises
     assert sorted(p.name for p in later.iterdir()) == ["Maybe", "Spring 2024"]
     assert (later / "Maybe" / "Fall 2024").is_dir()
+
+
+def test_season_named_show_without_season_is_refused(show, later):
+    named = show.rename(show.parent / "fall 2024")
+    with pytest.raises(moves.MoveError, match="Rename the folder"):
+        moves.move_into_season(named, later, None)
+    assert (named / "1.mkv").is_file()
+    assert list(later.iterdir()) == []
+
+
+def test_season_named_show_with_known_season_moves(show, later):
+    named = show.rename(show.parent / "Fall 2024")
+    dest = later / "Fall 2024" / "Fall 2024"
+    assert moves.move_into_season(named, later, "Fall 2024") == dest
