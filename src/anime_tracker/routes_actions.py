@@ -22,7 +22,9 @@ from anime_tracker.app import (
     needs_sorting,
     require_entry,
 )
+from anime_tracker.library import is_season_folder
 from anime_tracker.settings import Root
+from anime_tracker.titles import clean_title
 
 # What reading or replacing a state file raises: ValueError for bad JSON or
 # text, RecursionError for JSON nested too deeply.
@@ -260,6 +262,8 @@ def register(app, services: TrackerServices) -> None:
 
         Raises ``moves.MoveError``, with no state carried over.
         """
+        if "later" in (entry.root.kind, dest_root.kind):
+            _check_keeps_name(entry)
         if dest_root.kind == "later":
             meta_entry = _saved_meta(entry)
             season = meta_entry.season_label if meta_entry else None
@@ -271,6 +275,23 @@ def register(app, services: TrackerServices) -> None:
         if entry.root.kind == "later":
             moves.remove_empty_season_folder(entry.path.parent, Path(entry.root.path))
         return dest_path, warning
+
+    def _check_keeps_name(entry) -> None:
+        """Refuse a move that would leave behind the folder naming the show.
+
+        A move takes only the folder itself, so one such as ``Show/Season 1``
+        would arrive without the show's name.
+        """
+        folder, parent = entry.path, entry.path.parent
+        root = Path(entry.root.path)
+        if clean_title(folder.name)[0] or parent == root:
+            return
+        if entry.root.kind == "later" and parent.parent == root and is_season_folder(parent.name):
+            return
+        raise moves.MoveError(
+            f"Moving “{folder.name}” out of “{parent.name}” would lose the show's name. "
+            f"Rename the folder first (for example “{parent.name} {folder.name}”)."
+        )
 
     def _carry_over(old_key: str, new_key: str) -> str | None:
         """Re-key the state of a moved entry; the warning if any was not."""

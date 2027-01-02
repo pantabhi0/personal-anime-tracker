@@ -1592,6 +1592,9 @@ def test_sort_later_sorts_loose_shows_and_names_failures(later, make_files):
     _services(http).invalidate()
     entries = http.get("/api/library").get_json()["entries"]
     assert sorted(e["name"] for e in entries if e["needs_sorting"]) == ["B", "C"]
+    old_key = tracking.entry_key(root / "B")
+    assert http.post("/api/watched", json={"key": old_key, "count": 1}).status_code == 200
+    assert http.post("/api/fav", json={"key": old_key}).status_code == 200
 
     foreign = http.post("/api/sort-later", headers={"Origin": "http://evil.example"})
     assert foreign.status_code == 403
@@ -1603,6 +1606,49 @@ def test_sort_later_sorts_loose_shows_and_names_failures(later, make_files):
     assert (root / "Fall 2024" / "B" / "B - 01.mkv").is_file()
     for untouched in ("C", "No Details", "Maybe/E"):
         assert (root / untouched).is_dir()
+    new_key = tracking.entry_key(root / "Fall 2024" / "B")
+    entries = http.get("/api/library").get_json()["entries"]
+    moved = next(e for e in entries if e["key"] == new_key)
+    assert (moved["watched"], moved["favorite"]) == (1, True)
+
+
+@pytest.mark.parametrize("source, dest", [("ongoing", "later"), ("later", "ongoing")])
+def test_move_that_would_lose_the_show_name_is_refused(later, tmp_path, make_files, source, dest):
+    http, _key, later_root = later
+    ongoing = tmp_path / "Ongoing"
+    ongoing.mkdir()
+    http.post("/api/roots", json={"path": str(ongoing), "kind": "ongoing"})
+    roots = {"ongoing": ongoing, "later": later_root}
+    make_files(roots[source], "Frieren/Season 1/x - 01.mkv")
+    _services(http).invalidate()
+    key = tracking.entry_key(roots[source] / "Frieren" / "Season 1")
+
+    resp = http.post("/api/move", json={"key": key, "dest_root": str(roots[dest])})
+    assert resp.status_code == 400
+    error = resp.get_json()["error"]
+    assert "Season 1" in error and "Frieren" in error and "ename" in error
+    assert http.get("/api/show", query_string={"key": key}).status_code == 200
+    assert (roots[source] / "Frieren" / "Season 1" / "x - 01.mkv").is_file()
+
+
+@pytest.mark.parametrize("folder, source, dest", [
+    ("Maybe/Show A2", "ongoing", "later"),
+    ("Fall 2024/Season 1", "later", "ongoing"),
+    ("Season 1", "ongoing", "later"),
+    ("Frieren/Season 1", "ongoing", "completed"),
+])
+def test_moves_that_keep_working_for_subfolders(later, completed_root, tmp_path, make_files, folder, source, dest):
+    http, _key, later_root = later
+    ongoing = tmp_path / "Ongoing"
+    ongoing.mkdir()
+    http.post("/api/roots", json={"path": str(ongoing), "kind": "ongoing"})
+    roots = {"ongoing": ongoing, "later": later_root, "completed": completed_root}
+    make_files(roots[source], f"{folder}/x - 01.mkv")
+    _services(http).invalidate()
+    key = tracking.entry_key(roots[source] / folder)
+
+    resp = http.post("/api/move", json={"key": key, "dest_root": str(roots[dest])})
+    assert resp.status_code == 200, resp.get_json()
 
 
 @pytest.mark.parametrize("season, status", [(None, 400), ("FALL", 200)])
