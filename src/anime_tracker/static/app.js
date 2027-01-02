@@ -302,9 +302,17 @@
   }
 
   // ---------- counts / filtering / sorting ----------
+  function hasRoot(kind) {
+    return state.roots.some(function (r) { return r.kind === kind; });
+  }
+
+  function isReleased(e) {
+    return e.status === "FINISHED" || e.status === "CANCELLED";
+  }
+
   // Started, with an episode ready to play, and not put on hold.
   function isWatching(e) {
-    return e.watched > 0 && !!e.next_on_disk && !e.finished && !e.on_hold;
+    return e.watched > 0 && !!e.next_on_disk && !e.finished && !e.on_hold && e.root_kind !== "later";
   }
 
   function matchesQuery(e) {
@@ -325,7 +333,8 @@
     var list = state.entries.filter(function (e) {
       if (state.tab === "watching" && !isWatching(e)) return false;
       if (state.tab === "ongoing" && e.root_kind !== "ongoing") return false;
-      if (state.tab === "completed" && e.root_kind !== "completed") return false;
+      if (state.tab === "later" && !(e.root_kind === "later" && !isReleased(e))) return false;
+      if (state.tab === "completed" && e.root_kind !== "completed" && !(e.root_kind === "later" && isReleased(e))) return false;
       if (state.tab === "favorites" && !e.favorite) return false;
       return matchesQuery(e);
     });
@@ -589,7 +598,28 @@
       "</div>";
   }
 
+  // Tiles under a heading per season, newest first. The headings sit in the
+  // grid itself, so the arrow keys still move by position across them.
+  var SEASONS = ["Winter", "Spring", "Summer", "Fall"];
+  function seasonGridHtml(list) {
+    function rank(season) {
+      if (!season) return -1;
+      var part = season.split(" ");
+      return Number(part[1]) * 4 + SEASONS.indexOf(part[0]);
+    }
+    var groups = {};
+    list.forEach(function (e) { (groups[e.season || ""] = groups[e.season || ""] || []).push(e); });
+    return Object.keys(groups)
+      .sort(function (a, b) { return rank(b) - rank(a); })
+      .map(function (season) {
+        return '<h2 class="season-head">' + esc(season || "Season unknown") + "</h2>" + groups[season].map(tileHtml).join("");
+      }).join("");
+  }
+
   function renderLibrary() {
+    var hasLater = hasRoot("later");
+    if (state.tab === "later" && !hasLater) state.tab = "all";
+    $('#tabs button[data-tab="later"]').hidden = !hasLater;
     document.querySelectorAll("#tabs button[data-tab]").forEach(function (btn) {
       var on = btn.getAttribute("data-tab") === state.tab;
       btn.classList.toggle("active", on);
@@ -621,7 +651,11 @@
           ? "Nothing in progress. Shows you have started appear here while they have an episode ready to play."
           : state.tab === "favorites"
             ? "No favorites yet. Use the heart on a cover to add one."
-            : "No shows here yet. Add a library folder in Settings.";
+            : state.tab === "later"
+              ? "Nothing here. Shows you move to Later stay here until they finish airing."
+              : state.tab === "completed" && hasLater
+                ? "Nothing here yet. Shows you move to Later appear here once they have finished airing."
+                : "No shows here yet. Add a library folder in Settings.";
     }
 
     if (state.tab === "watching") {
@@ -645,7 +679,7 @@
     }
     $("#library-title").textContent = watching.length ? "Everything else" : shows(list.length);
     grid.className = "grid";
-    grid.innerHTML = list.map(tileHtml).join("");
+    grid.innerHTML = state.tab === "completed" && hasLater ? seasonGridHtml(list) : list.map(tileHtml).join("");
   }
 
   function openTab(tab) {
@@ -1526,9 +1560,10 @@
 
     ctx.setKind = function (kind) {
       ctx.kind = kind;
-      var c = $(".kind-completed", ctx.container), o = $(".kind-ongoing", ctx.container);
-      if (c) c.classList.toggle("active", kind === "completed");
-      if (o) o.classList.toggle("active", kind === "ongoing");
+      ["completed", "ongoing", "later"].forEach(function (k) {
+        var btn = $(".kind-" + k, ctx.container);
+        if (btn) btn.classList.toggle("active", kind === k);
+      });
     };
 
     ctx.load = function (path) {
@@ -1580,12 +1615,14 @@
           '<span class="kind-toggle" role="group" aria-label="Root type">' +
             '<button type="button" class="kind-completed active">Completed</button>' +
             '<button type="button" class="kind-ongoing">Ongoing</button>' +
+            '<button type="button" class="kind-later">Later</button>' +
           "</span>" +
           '<button type="button" class="primary picker-add">Add this folder</button>' +
         "</div>" +
       "</div>";
     $(".kind-completed", container).onclick = function () { ctx.setKind("completed"); };
     $(".kind-ongoing", container).onclick = function () { ctx.setKind("ongoing"); };
+    $(".kind-later", container).onclick = function () { ctx.setKind("later"); };
     $(".picker-up", container).onclick = function () {
       var parent = container.getAttribute("data-parent");
       if (parent) ctx.load(parent);

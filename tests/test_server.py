@@ -1616,3 +1616,10 @@ def test_move_season_named_show_to_later_stays_listed(later, completed_root, mak
     assert http.post("/api/move", json={"key": key, "dest_root": str(root)}).status_code == status
     entries = http.get("/api/library").get_json()["entries"]
     assert "Fall 2024" in [e["name"] for e in entries]
+
+
+def test_later_tab_and_folder_type_present(client):
+    http, _fake = client
+    page = http.get("/").get_data(as_text=True)
+    assert page.index('data-tab="ongoing"') < page.index('data-tab="later" hidden') < page.index('data-tab="completed"')
+    assert "kind-later" in http.get("/static/app.js").get_data(as_text=True)
