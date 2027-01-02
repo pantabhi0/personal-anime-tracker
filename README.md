@@ -13,7 +13,8 @@ inside each show folder as the source of truth.
   it, and they go to your system trash. Only the Empty button in Settings
   makes the app remove them permanently. Apart from that, it changes your
   library only to write `N.txt` progress markers and to move show folders
-  when you ask.
+  when you ask (creating and removing the season folders of a Later folder as
+  it does).
 - **Tab-free metadata.** Covers, synopses, and totals are fetched from
   AniList and cached locally; browsing and progress tracking work offline
   once entries are cached (new matches and cover downloads need internet).
@@ -89,16 +90,18 @@ On first launch a setup wizard asks you to add your library folders
 1. Use the folder picker to navigate to a folder that holds your shows
    (on Windows you can browse drives; you can also paste a path). Picking
    is read-only browsing — nothing is registered until you add it.
-2. Label the root **completed** (finished series) or **ongoing**
-   (currently airing / in progress). The two kinds are kept apart in the
-   library view.
+2. Label the root **completed** (finished series), **ongoing** (what you are
+   watching now) or **later** (shows you are putting away for another time;
+   see [Keeping shows for later](#keeping-shows-for-later)). The library view
+   has a tab for each.
 3. Add as many roots as you like, then press **Finish**.
 
 Rules worth knowing:
 
 - **Roots must not overlap.** A root that is equal to, contains, or sits
   inside an existing root is rejected (comparison is Windows-normalized
-  for case and drives).
+  for case and drives). So a Later folder goes beside your other library
+  folders, not inside one of them.
 - **An entry (show) is the highest folder under a root that directly
   contains episodes.** Folders above it are just containers; everything
   below it (subfolders, season folders) belongs to that one entry.
@@ -143,11 +146,41 @@ which (two identical copies, for example), it leaves the marks alone. A renamed
 folder keeps its AniList match; use **More → Refresh details** to match it again
 by its new name.
 
+## Keeping shows for later
+
+If you pick up more shows than you watch each season, make a folder such as
+`Later` and add it as a **later** library folder. Ongoing then holds only what
+you leave there.
+
+- **Moving a show:** a show in an Ongoing folder has a **Move to Later**
+  button on its cover (the clock) and on its page; a show in Later has **Move to
+  Ongoing**. The button appears once you have a folder of the other type, and
+  asks where to move the show if you have more than one. **More → Move to
+  another library folder…** works too. Nothing moves unless you click, and a
+  folder with the same name at the destination stops the move.
+- **Season folders:** a show moved to Later goes into a folder named for the
+  season it started airing, such as `Summer 2026`, or directly into Later if
+  AniList gives no season. A folder with a season name directly inside Later is
+  never listed as a show, and once the app moves the last thing out of it, the
+  empty folder is removed. A show whose own folder is named like that and has no
+  known season must be renamed before it can move to Later.
+- **Sort them:** if shows sit directly in Later although their season is known
+  (you put them there yourself, say), the Later and Completed tabs say so, and
+  one click moves them into season folders.
+- **Which tab:** a show in Later that is still airing, not yet aired, on a break
+  or without details is under **Later**. Once it has finished airing or was
+  cancelled, it is under **Completed** instead; its folder does not move. While
+  you have a Later folder, Completed is grouped by season, newest first.
+- **Watching** leaves out shows in Later, even ones you have started.
+- **Downloads:** if your downloader still saves to the old folder, it creates a
+  second show there. Point it at the new folder, or merge the two by hand.
+
 ## Watching, on hold, and missing episodes
 
 - **Watching** lists shows you have started that have an episode ready to
-  play, the most recently watched first. **Put on hold** on a show's page
-  takes it off that list and keeps its progress.
+  play, the most recently watched first, apart from shows in a Later folder.
+  **Put on hold** on a show's page takes it off that list and keeps its
+  progress.
 - **Missing episodes:** a show with an unwatched gap (episodes 6 and 8, but no
   7) says so on its card and page. It stays quiet when a file in the show
   folder has no readable episode number. Subfolders are not checked, and
@@ -214,7 +247,7 @@ minutes.
 
 Open **Settings** in the app to change:
 
-- **Library folders** — add/remove roots (typed completed/ongoing, no overlaps).
+- **Library folders** — add/remove roots (typed completed/ongoing/later, no overlaps).
 - **Player** — Auto-detect, a platform preset, or a custom executable path.
 - **Resume episodes where you stopped** — on by default, and only for mpv: it
   starts mpv with `--save-position-on-quit`. Other players use their own
