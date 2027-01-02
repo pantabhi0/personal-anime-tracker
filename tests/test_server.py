@@ -1623,3 +1623,10 @@ def test_later_tab_and_folder_type_present(client):
     page = http.get("/").get_data(as_text=True)
     assert page.index('data-tab="ongoing"') < page.index('data-tab="later" hidden') < page.index('data-tab="completed"')
     assert "kind-later" in http.get("/static/app.js").get_data(as_text=True)
+
+
+def test_move_to_later_controls_present(client):
+    http, _fake = client
+    script = http.get("/static/app.js").get_data(as_text=True)
+    for part in ("card-move", "Move to Later", "Move to Ongoing", "/api/sort-later"):
+        assert part in script

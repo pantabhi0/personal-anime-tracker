@@ -131,6 +131,7 @@
     folder: '<path d="M3.5 6.5h6l2 2.5h9v9.5h-17z"/>',
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     undo: '<path d="M8.5 5 4 9.5 8.5 14M4 9.5h10a5.5 5.5 0 0 1 0 11h-3"/>',
+    later: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/>',
     trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/>',
   };
   function icon(name) {
@@ -174,6 +175,8 @@
     version: null,
     setupRoots: [], // roots added during the setup wizard
     pickerContext: null, // {onAdd(root), container} while a picker is mounted
+    moving: {}, // key -> true while a one-click move runs
+    sorting: false,
     libraryScroll: 0, // where the library was when a show was opened
     episodePage: null, // chosen page of 100 episode blocks; null = the current one
   };
@@ -557,6 +560,97 @@
       playBtn(e, "round", esc(e.next_on_disk)) + "</div>";
   }
 
+  // Where the one-click button takes a show, or null where there is no button.
+  function moveTarget(e) {
+    if (e.root_kind === "ongoing" && hasRoot("later")) return "later";
+    if (e.root_kind === "later" && hasRoot("ongoing")) return "ongoing";
+    return null;
+  }
+  function moveLabel(target) { return target === "later" ? "Move to Later" : "Move to Ongoing"; }
+  function moveIcon(target) { return icon(target === "later" ? "later" : "undo"); }
+  function moveAttrs(e) {
+    return ' data-move="' + esc(e.key) + '"' + (state.moving[e.key] ? " disabled" : "");
+  }
+  function cardMoveBtn(e, title) {
+    var target = moveTarget(e);
+    if (!target) return "";
+    return '<button type="button" class="card-move"' + moveAttrs(e) + ' aria-label="' +
+      esc("Move " + title + " to " + (target === "later" ? "Later" : "Ongoing")) + '" title="' + moveLabel(target) + '">' +
+      moveIcon(target) + "</button>";
+  }
+
+  function setMoving(key, on) {
+    if (on) state.moving[key] = true; else delete state.moving[key];
+    document.querySelectorAll("[data-move]").forEach(function (btn) {
+      if (btn.getAttribute("data-move") === key) btn.disabled = on;
+    });
+  }
+
+  function moveShow(e) {
+    if (state.moving[e.key]) return;
+    var target = moveTarget(e);
+    var dests = state.roots.filter(function (r) { return r.kind === target; });
+    if (dests.length > 1) { openMoveDialog(e); return; }
+    setMoving(e.key, true);
+    api("/api/move", { method: "POST", body: { key: e.key, dest_root: dests[0].path } })
+      .then(function (r) {
+        delete state.moving[e.key];
+        return afterMove(e, r);
+      })
+      .catch(function (err) {
+        setMoving(e.key, false);
+        toastError(err);
+      });
+  }
+
+  // Stays in the current view; only a view of the moved show follows it.
+  function afterMove(show, r) {
+    if (state.detailKey === show.key) state.detailKey = r.key;
+    if (state.selectedKey === show.key) state.selectedKey = r.key;
+    return loadLibrary().then(function () {
+      var moved = state.entries.find(function (e) { return e.key === r.key; });
+      toast(r.warning || (moved ? movedText(moved, r.folder) : "Moved."), !!r.warning);
+    });
+  }
+
+  function movedText(e, folder) {
+    if (e.root_kind !== "later") return "Moved to " + (e.root_kind === "ongoing" ? "Ongoing." : "Completed.");
+    var text = "Moved to Later" + (folder ? ", in " + folder : "") + ".";
+    if (isReleased(e)) {
+      text += " Find it under Completed, because " +
+        (e.status === "CANCELLED" ? "it was cancelled." : "it has finished airing.");
+    }
+    return text;
+  }
+
+  function sortLineHtml() {
+    var n = state.entries.filter(function (e) { return e.needs_sorting; }).length;
+    if (!n) return "";
+    return '<div class="library-head"><p>' + shows(n) + (n === 1 ? " is" : " are") +
+      ' not in a season folder yet.</p><button type="button" class="quiet" id="sort-later"' +
+      (state.sorting ? " disabled" : "") + ">" + (n === 1 ? "Sort it" : "Sort them") + "</button></div>";
+  }
+
+  function sortLater() {
+    state.sorting = true;
+    $("#sort-later").disabled = true;
+    api("/api/sort-later", { method: "POST", body: {} })
+      .then(function (r) {
+        state.sorting = false;
+        return loadLibrary().then(function () {
+          var text = "Sorted " + shows(r.sorted) + " into season folders." +
+            r.failed.map(function (f) { return " Could not move " + f.name + ": " + f.error; }).join("") +
+            (r.warning ? " " + r.warning : "");
+          toast(text, r.failed.length > 0 || !!r.warning);
+        });
+      })
+      .catch(function (err) {
+        state.sorting = false;
+        renderLibrary();
+        toastError(err);
+      });
+  }
+
   function tileHtml(e) {
     var title = e.title || e.name;
     var lines = [leftText(e), sortValue(e)].filter(Boolean).join(", ");
@@ -564,6 +658,7 @@
       (e.on_hold ? '<span class="tag">On hold</span>' : airingChip(e)) +
       '<button type="button" class="card-fav' + (e.favorite ? " is-fav" : "") + '" aria-pressed="' + !!e.favorite +
         '" aria-label="' + esc("Favorite " + title) + '" title="Favorite">' + icon("heart") + "</button>" +
+      cardMoveBtn(e, title) +
       playBtn(e, "over", "Play episode " + esc(e.next_on_disk)) + "</div>" +
       cardTitle(e) + stripHtml(e) + "<p>" + esc(lines) + "</p>" +
       (downloadedText(e) ? "<p>" + esc(downloadedText(e)) + "</p>" : "") + missingHtml(e) + "</div>";
@@ -641,6 +736,8 @@
       return;
     }
 
+    if ((state.tab === "later" || state.tab === "completed") && !state.query) lead.innerHTML = sortLineHtml();
+
     var list = filteredEntries();
     empty.hidden = list.length > 0;
     head.hidden = !list.length || state.tab === "watching"; // Watching has its own order
@@ -702,6 +799,10 @@
       openTab("watching");
       return;
     }
+    if (ev.target.closest("#sort-later")) {
+      sortLater();
+      return;
+    }
     var card = ev.target.closest(".card");
     if (!card) return;
     var key = card.getAttribute("data-key");
@@ -713,6 +814,8 @@
       if (fav.disabled) return;
       fav.disabled = true;
       toggleFavorite(key).then(function () { fav.disabled = false; });
+    } else if (ev.target.closest(".card-move")) {
+      moveShow(state.entries.find(function (e) { return e.key === key; }));
     } else {
       selectEntry(key, false);
       openDetail(key);
@@ -972,6 +1075,9 @@
           '<div class="detail-actions">' +
             '<button type="button" id="fav-btn" class="quiet' + (show.favorite ? " is-fav" : "") + '" aria-pressed="' + !!show.favorite + '">' + icon("heart") + (show.favorite ? "Favorited" : "Favorite") + "</button>" +
             '<button type="button" id="open-folder-btn" class="quiet">' + icon("folder") + "Open folder</button>" +
+            (moveTarget(show)
+              ? '<button type="button" id="move-to-btn" class="quiet"' + moveAttrs(show) + ">" + moveIcon(moveTarget(show)) + moveLabel(moveTarget(show)) + "</button>"
+              : "") +
             (show.finished
               ? '<button type="button" id="rewatch-btn" class="quiet">' + icon("check") + "Log a rewatch</button>"
               : '<button type="button" id="finish-btn" class="quiet">' + icon("check") + "Mark finished</button>") +
@@ -1158,6 +1264,7 @@
       api("/api/open-folder", { method: "POST", body: { key: show.key } })
         .then(function () { toast("Folder opened."); }).catch(toastError);
     };
+    if ($("#move-to-btn")) $("#move-to-btn").onclick = function () { moveShow(show); };
     $("#move-btn").onclick = function () { openMoveDialog(show); };
     $("#pin-btn").onclick = function () { openPinDialog(show); };
     $("#unpin-btn").onclick = function () {
@@ -1881,10 +1988,7 @@
       api("/api/move", { method: "POST", body: { key: show.key, dest_root: chosen } })
         .then(function (r) {
           closeOverlay("#move-dialog");
-          state.detailKey = r.key;
-          state.selectedKey = r.key;
-          toast(r.warning || "Moved.", !!r.warning);
-          loadLibrary().then(function () { return refreshDetail(); });
+          afterMove(show, r);
         })
         .catch(function (err) {
           // Collision and other server errors are shown verbatim.

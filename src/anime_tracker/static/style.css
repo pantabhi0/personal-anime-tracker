@@ -162,6 +162,7 @@ main { width: 100%; max-width: 1432px; margin: 0 auto; padding: 10px 36px 48px; 
 .library-head { display: flex; align-items: center; gap: 8px; margin: 40px 0 16px; }
 .library-head h2 { margin-right: auto; }
 #lead:empty + .library-head { margin-top: 10px; }
+#lead > .library-head:first-child { margin: 10px 0 0; }
 .sort-label { color: var(--muted); display: flex; align-items: center; gap: 10px; }
 .sort-label select { color: var(--text); }
 .empty-note { color: var(--muted); padding: 40px 0; max-width: 60ch; }
@@ -231,7 +232,8 @@ h3 .open-show {
   position: absolute; top: 8px; left: 8px; padding: 3px 9px;
   background: var(--bg); border-radius: 6px; font-size: 12px; font-weight: 600;
 }
-.card-fav { position: absolute; top: 5px; right: 5px; width: 36px; padding: 0; background: var(--bg); opacity: 0; }
+.card-fav, .card-move { position: absolute; top: 5px; right: 5px; width: 36px; padding: 0; background: var(--bg); opacity: 0; }
+.card-move { top: 45px; }
 .card-fav.is-fav svg, #fav-btn.is-fav svg { fill: currentColor; }
 .over {
   position: absolute; inset: auto 0 0; min-height: 44px; border-radius: 0;
@@ -240,9 +242,11 @@ h3 .open-show {
 }
 .over:hover { background: color-mix(in oklab, var(--accent) 88%, var(--text)); }
 .tile:hover .card-fav, .tile:focus-within .card-fav, .tile:focus .card-fav, .card-fav.is-fav { opacity: 1; }
+.tile:hover .card-move, .tile:focus-within .card-move, .tile:focus .card-move { opacity: 1; }
+.tile .card-move:disabled { opacity: 0.45; }
 .tile:hover .over, .tile:focus-within .over, .tile:focus .over { transform: none; }
 @media (hover: none) {
-  .card-fav { opacity: 1; }
+  .card-fav, .card-move { opacity: 1; }
   .over { transform: none; }
 }
 
@@ -473,7 +477,7 @@ h3 .open-show {
 button, summary, .slot.ready b { transition: background-color 140ms, color 140ms, transform 140ms var(--ease); }
 button:active:not(:disabled):not(.open-show), summary:active { transform: scale(0.96); }
 .over { transition: transform 200ms var(--ease), background-color 140ms; }
-.card-fav { transition: opacity 140ms, background-color 140ms, transform 140ms var(--ease); }
+.card-fav, .card-move { transition: opacity 140ms, background-color 140ms, transform 140ms var(--ease); }
 .cover-plate > img, .stage-art > img, .cont-art > img, .row-art > img { transition: transform 420ms var(--ease); }
 .card:hover :is(.cover-plate, .stage-art, .cont-art, .row-art) > img { transform: scale(1.035); }
 .stage-art, .cont-art, .row-art { overflow: hidden; }
