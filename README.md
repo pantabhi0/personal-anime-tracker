@@ -93,7 +93,7 @@ On first launch a setup wizard asks you to add your library folders
 2. Label the root **completed** (finished series), **ongoing** (what you are
    watching now) or **later** (shows you are putting away for another time;
    see [Keeping shows for later](#keeping-shows-for-later)). The library view
-   has a tab for each.
+   has tabs for these; the Later tab appears once you add a Later folder.
 3. Add as many roots as you like, then press **Finish**.
 
 Rules worth knowing:
@@ -104,7 +104,8 @@ Rules worth knowing:
   folders, not inside one of them.
 - **An entry (show) is the highest folder under a root that directly
   contains episodes.** Folders above it are just containers; everything
-  below it (subfolders, season folders) belongs to that one entry.
+  below it (subfolders, season folders) belongs to that one entry. A season
+  folder such as `Fall 2024` directly inside a Later folder is never a show.
 - Removing a root (in Settings) only unregisters it — your files and
   progress markers stay exactly where they are on disk.
 
@@ -157,7 +158,9 @@ you leave there.
   Ongoing**. The button appears once you have a folder of the other type, and
   asks where to move the show if you have more than one. **More → Move to
   another library folder…** works too. Nothing moves unless you click, and a
-  folder with the same name at the destination stops the move.
+  folder with the same name at the destination stops the move. So does a
+  relative link that would stop working in the new place. A subfolder such as
+  `Frieren/Season 1` must be renamed before it moves to or from Later.
 - **Season folders:** a show moved to Later goes into a folder named for the
   season it started airing, such as `Summer 2026`, or directly into Later if
   AniList gives no season. A folder with a season name directly inside Later is
