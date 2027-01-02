@@ -69,6 +69,7 @@ _MAX_RATE_LIMIT_WAIT = 90.0
 _GIVE_UP_AFTER = 3  # entries in a row that could not reach AniList
 
 _RELATION_TYPES = ("PREQUEL", "SEQUEL")
+_SEASONS = ("WINTER", "SPRING", "SUMMER", "FALL")
 
 _BULK_PAGE_SIZE = 50
 _SEARCH_PER_PAGE = 10
@@ -78,6 +79,7 @@ _MEDIA_FIELDS = """
       title { romaji english native }
       synonyms
       averageScore
+      season
       seasonYear
       startDate { year }
       status
@@ -182,6 +184,14 @@ class AniListEntry:
     format: str | None = None
     duration: int | None = None  # minutes per episode
     relations: list[dict] = field(default_factory=list)  # prequels and sequels
+    season: str | None = None  # of the first airing, as AniList names it
+
+    @property
+    def season_label(self) -> str | None:
+        """``"Fall 2024"``, or None unless both season and year are known."""
+        if self.season is None or self.year is None:
+            return None
+        return f"{self.season.title()} {self.year}"
 
     def to_dict(self) -> dict:
         return {
@@ -202,6 +212,7 @@ class AniListEntry:
             "format": self.format,
             "duration": self.duration,
             "relations": [dict(r) for r in self.relations],
+            "season": self.season,
         }
 
     @classmethod
@@ -229,7 +240,12 @@ class AniListEntry:
             format=data.get("format"),
             duration=_safe_int(data.get("duration")),
             relations=_safe_relations(data.get("relations")),
+            season=_safe_season(data.get("season")),
         )
+
+
+def _safe_season(value) -> str | None:
+    return value if value in _SEASONS else None
 
 
 def _safe_relations(value) -> list[dict]:
@@ -297,6 +313,7 @@ def _entry_from_media(media) -> AniListEntry | None:
         format=media.get("format"),
         duration=_safe_int(media.get("duration")),
         relations=_relations_from_media(media),
+        season=_safe_season(media.get("season")),
     )
 
 
@@ -748,6 +765,8 @@ class MetaStore:
             return False
         if "relations" not in record["meta"]:
             return False  # saved before relations and duration were fetched
+        if "season" not in record["meta"]:
+            return False  # saved before the season was fetched
         if not meta.genres or not meta.cover_url:
             return False
         if cover_path(self.covers_dir, meta.anilist_id) is None:

@@ -54,7 +54,7 @@ class RecordingLauncher:
         return list(argv)
 
 
-def meta(anilist_id=1, *, status="FINISHED", total=2, romaji="Show A"):
+def meta(anilist_id=1, *, status="FINISHED", total=2, romaji="Show A", season=None):
     return metadata.AniListEntry(
         anilist_id=anilist_id,
         title_romaji=romaji,
@@ -67,6 +67,7 @@ def meta(anilist_id=1, *, status="FINISHED", total=2, romaji="Show A"):
         genres=["Action"],
         cover_url=None,  # hermetic: ensure_cover must not touch the network
         format="TV",
+        season=season,
     )
 
 
@@ -328,6 +329,14 @@ def pin_show_a(http, fake, key):
     resp = http.post("/api/pin", json={"key": key, "anilist_id": 1})
     assert resp.status_code == 200, resp.get_json()
     fake.by_id_calls.clear()
+
+
+def test_season_in_entry_view(library_client):
+    http, fake, key = library_client
+    assert http.get("/api/library").get_json()["entries"][0]["season"] is None
+    fake.by_id[1] = meta(season="FALL")
+    pin_show_a(http, fake, key)
+    assert http.get("/api/library").get_json()["entries"][0]["season"] == "Fall 2024"
 
 
 def test_watched_endpoint_persists_episode_cutoff(library_client, completed_root):

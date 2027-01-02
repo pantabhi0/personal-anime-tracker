@@ -838,7 +838,22 @@ def test_relations_keep_only_anime_prequels_and_sequels():
     assert metadata.AniListEntry.from_dict({"anilist_id": 1, "relations": ["x", {}]}).relations == []
 
 
-def test_records_saved_without_relations_are_stale(tmp_path):
+def test_season_is_read_saved_and_labelled():
+    media = {**media_dict(), "season": "FALL", "seasonYear": 2026}
+    entry = metadata._entry_from_media(media)
+    assert entry.season_label == "Fall 2026"
+    assert metadata.AniListEntry.from_dict(entry.to_dict()) == entry
+    assert "season\n" in metadata._MEDIA_FIELDS
+
+
+@pytest.mark.parametrize("season, year", [(None, 2026), ("MONSOON", 2026), (["FALL"], 2026), ("FALL", None)])
+def test_unknown_season_has_no_label(season, year):
+    data = {"anilist_id": 1, "season": season, "year": year}
+    assert metadata.AniListEntry.from_dict(data).season_label is None
+
+
+@pytest.mark.parametrize("field", ["relations", "season"])
+def test_records_saved_without_relations_are_stale(tmp_path, field):
     store = _store(tmp_path)
     entry = _entry_obj(2, "B")
     entry.genres, entry.cover_url = ["Action"], "https://x/2.jpg"
@@ -847,7 +862,7 @@ def test_records_saved_without_relations_are_stale(tmp_path):
     _record(store, "k", entry, 1000.0)
     record = store.get("k")
     assert store.is_fresh(record, 1001.0) is True
-    del record["meta"]["relations"]
+    del record["meta"][field]
     assert store.is_fresh(record, 1001.0) is False
 
 

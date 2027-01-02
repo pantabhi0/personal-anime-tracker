@@ -414,6 +414,7 @@ def entry_view(services: TrackerServices, entry, view_state: ViewState | None = 
         "title_native": meta_entry.title_native if meta_entry else None,
         "score": meta_entry.score if meta_entry else None,
         "year": meta_entry.year if meta_entry else None,
+        "season": meta_entry.season_label if meta_entry else None,
         "status": meta_entry.status if meta_entry else None,
         "description": meta_entry.description if meta_entry else None,
         "next_airing_at": meta_entry.next_airing_at if meta_entry else None,
