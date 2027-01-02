@@ -591,15 +591,30 @@
     var target = moveTarget(e);
     var dests = state.roots.filter(function (r) { return r.kind === target; });
     if (dests.length > 1) { openMoveDialog(e); return; }
-    setMoving(e.key, true);
-    api("/api/move", { method: "POST", body: { key: e.key, dest_root: dests[0].path } })
+    runMove(e, dests[0].path);
+  }
+
+  function moveDialogShows(key) {
+    return !$("#move-dialog").hidden && $("#move-body").getAttribute("data-key") === key;
+  }
+
+  function runMove(show, dest) {
+    if (state.moving[show.key]) return;
+    setMoving(show.key, true);
+    api("/api/move", { method: "POST", body: { key: show.key, dest_root: dest } })
       .then(function (r) {
-        delete state.moving[e.key];
-        return afterMove(e, r);
+        delete state.moving[show.key];
+        // Stale now, whether it started the move or was opened during it.
+        if (moveDialogShows(show.key)) closeOverlay("#move-dialog");
+        return afterMove(show, r);
       })
       .catch(function (err) {
-        setMoving(e.key, false);
-        toastError(err);
+        setMoving(show.key, false);
+        if (!moveDialogShows(show.key)) { toastError(err); return; }
+        // Collision and other server errors are shown verbatim.
+        var errBox = $("#move-body .move-error");
+        errBox.hidden = false;
+        errBox.textContent = err.message;
       });
   }
 
@@ -1950,6 +1965,7 @@
   function openMoveDialog(show) {
     openOverlay("#move-dialog");
     var body = $("#move-body");
+    body.setAttribute("data-key", show.key);
     var sourcePath = show.key || "";
     var roots = state.roots.length ? state.roots : [];
     var rows = roots.map(function (r) {
@@ -1975,7 +1991,9 @@
         row.classList.add("selected");
         chosen = row.getAttribute("data-path");
         $(".move-confirm", body).textContent = "Move “" + (show.name || "") + "” to " + chosen;
-        $("#move-confirm", body).disabled = false;
+        var confirm = $("#move-confirm", body);
+        confirm.setAttribute("data-move", show.key); // so setMoving covers it
+        confirm.disabled = !!state.moving[show.key];
         var errBox = $(".move-error", body);
         errBox.hidden = true; errBox.textContent = "";
       });
@@ -1985,16 +2003,7 @@
       if (!chosen) return;
       var errBox = $(".move-error", body);
       errBox.hidden = true; errBox.textContent = "";
-      api("/api/move", { method: "POST", body: { key: show.key, dest_root: chosen } })
-        .then(function (r) {
-          closeOverlay("#move-dialog");
-          afterMove(show, r);
-        })
-        .catch(function (err) {
-          // Collision and other server errors are shown verbatim.
-          errBox.hidden = false;
-          errBox.textContent = err.message;
-        });
+      runMove(show, chosen);
     };
   }
 
