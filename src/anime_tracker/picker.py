@@ -20,7 +20,7 @@ from typing import Callable
 
 from anime_tracker.settings import Root
 
-VALID_KINDS = frozenset({"completed", "ongoing"})
+VALID_KINDS = frozenset({"completed", "ongoing", "later"})
 
 
 def _is_windows() -> bool:
@@ -86,7 +86,7 @@ def validate_new_root(raw_path: str, kind: str, existing: list[Root]) -> Root:
     """
     if kind not in VALID_KINDS:
         raise ValueError(
-            f"Unknown root kind {kind!r}: choose 'completed' or 'ongoing'."
+            f"Unknown root kind {kind!r}: choose 'completed', 'ongoing' or 'later'."
         )
     if raw_path is None or not str(raw_path).strip():
         raise ValueError("Choose a folder for the library root.")

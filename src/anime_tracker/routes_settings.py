@@ -127,7 +127,7 @@ def register(app, services: TrackerServices) -> None:
         if not isinstance(raw_path, str) or not raw_path.strip():
             return error_response("Choose a folder for the library root.", 400)
         if not isinstance(kind, str):
-            return error_response("Root kind must be 'completed' or 'ongoing'.", 400)
+            return error_response("Root kind must be 'completed', 'ongoing' or 'later'.", 400)
         try:
             root = picker.validate_new_root(raw_path, kind, services.settings.roots)
         except ValueError as exc:

@@ -5,7 +5,9 @@ contains at least one playable item (a supported video file, or a Blu-ray
 disc folder). Discovery descends through folders that contain nothing
 playable directly (franchise containers) and stops at the first entry
 folder; everything beneath an entry belongs to that entry as grouped
-contents, never as separate entries. The root itself is never an entry.
+contents, never as separate entries. The root itself is never an entry,
+nor is a season folder directly inside a Later root (see
+:func:`is_season_folder`).
 
 Items under an entry follow one recursive total order: a directory's
 direct items (video files plus any disc folders directly inside it) come
@@ -468,6 +470,14 @@ def collect_entry_items(entry_path: Path) -> list[PlayableItem]:
 # ---------------------------------------------------------------------------
 
 
+_SEASON_FOLDER_RE = re.compile(r"(?i)(winter|spring|summer|fall) \d{4}")
+
+
+def is_season_folder(name: str) -> bool:
+    """True for a season folder name such as ``Fall 2026``, in any case."""
+    return _SEASON_FOLDER_RE.fullmatch(name) is not None
+
+
 def _directly_contains_playable(directory: Path) -> bool:
     if is_bluray_disc_dir(directory):
         return True
@@ -486,6 +496,7 @@ def _entry_dirs_under(
     keep: frozenset[Path],
     *,
     include_self: bool = False,
+    season_folders: bool = False,
 ) -> list[Path]:
     found: list[Path] = []
     child_dirs: list[Path] = []
@@ -503,7 +514,9 @@ def _entry_dirs_under(
         if resolved in ancestors:
             continue
         next_ancestors = ancestors | {resolved}
-        if child in keep or _directly_contains_playable(child):
+        if season_folders and is_season_folder(child.name):
+            found.extend(_entry_dirs_under(child, next_ancestors, keep))
+        elif child in keep or _directly_contains_playable(child):
             found.append(child)
         else:
             found.extend(
@@ -521,12 +534,16 @@ def discover_entries(
     entry, and no entry is searched for beneath another entry.
 
     Folders in *keep* count as entries even with nothing playable
-    directly inside.
+    directly inside. In a Later root, season folders directly inside it are
+    searched for shows but are never entries themselves.
     """
     root_path = Path(root.path)
     entries: list[Entry] = []
     for entry_dir in _entry_dirs_under(
-        root_path, frozenset({_resolved(root_path)}), keep
+        root_path,
+        frozenset({_resolved(root_path)}),
+        keep,
+        season_folders=root.kind == "later",
     ):
         entries.append(
             Entry(

@@ -604,3 +604,33 @@ def test_seasons_in_one_folder_are_listed_in_order(lib_root, make_files):
     make_files(lib_root, *(f"Show/{n}" for n in (*S2, special, *S1)))
     items = collect_entry_items(lib_root / "Show")
     assert [i.label for i in items] == [*S1, *S2, special]
+
+
+# ---------------------------------------------------------------------------
+# Later folders
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("Fall 2026", True), ("winter 2027", True), ("Autumn 2026", False),
+    ("Fall 26", False), ("Summer 2026 Extras", False), ("2026", False),
+])
+def test_is_season_folder(name, expected):
+    assert library.is_season_folder(name) is expected
+
+
+def test_season_folders_in_later_are_never_shows(lib_root, make_files):
+    make_files(lib_root, "Fall 2026/stray.mkv", "Fall 2026/Show A/Show A - 01.mkv", "Show B/Show B - 01.mkv")
+    (lib_root / "winter 2027").mkdir()
+    (lib_root / "Summer 2026" / "Show C").mkdir(parents=True)
+
+    later = discover_entries(Root(path=str(lib_root), kind="later"))
+    assert sorted(e.name for e in later) == ["Show A", "Show B", "Show C"]
+
+    other = discover_entries(Root(path=str(lib_root), kind="ongoing"))
+    assert sorted(e.name for e in other) == ["Fall 2026", "Show B", "Show C", "winter 2027"]
+
+
+def test_season_name_deeper_in_later_is_an_ordinary_folder(lib_root):
+    (lib_root / "Maybe" / "Fall 2026").mkdir(parents=True)
+    assert [e.name for e in discover_entries(Root(path=str(lib_root), kind="later"))] == ["Fall 2026"]

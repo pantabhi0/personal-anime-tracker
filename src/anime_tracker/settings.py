@@ -14,7 +14,7 @@ from typing import Literal
 
 from anime_tracker import state
 
-RootKind = Literal["completed", "ongoing"]
+RootKind = Literal["completed", "ongoing", "later"]
 
 
 def _normalize_absolute(path: str) -> str:

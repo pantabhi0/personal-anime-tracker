@@ -210,3 +210,7 @@ def test_list_drives_windows_branch_via_platform_seam(monkeypatch):
 
 def test_default_start_is_home():
     assert picker.default_start() == Path.home()
+
+
+def test_validate_accepts_later_kind(tmp_path):
+    assert picker.validate_new_root(str(tmp_path), "later", []).kind == "later"
