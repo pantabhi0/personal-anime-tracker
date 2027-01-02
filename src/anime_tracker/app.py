@@ -42,6 +42,7 @@ __all__ = [
     "json_body",
     "require_entry",
     "entry_view",
+    "needs_sorting",
     "finished_view",
     "get_services",
 ]
@@ -374,6 +375,16 @@ def _display_title(services: TrackerServices, entry, meta_entry) -> str:
     return entry.name
 
 
+def needs_sorting(entry, meta_entry) -> bool:
+    """True for a show directly inside a Later folder whose season is known."""
+    return (
+        entry.root.kind == "later"
+        and entry.path.parent == Path(entry.root.path)
+        and meta_entry is not None
+        and meta_entry.season_label is not None
+    )
+
+
 def entry_view(services: TrackerServices, entry, view_state: ViewState | None = None) -> dict:
     if view_state is None:
         view_state = read_view_state(services)
@@ -435,6 +446,7 @@ def entry_view(services: TrackerServices, entry, view_state: ViewState | None = 
         "next_index": numbers.index(next_number) if next_number is not None else None,
         "cover": cover,
         "favorite": key in view_state.favorites,
+        "needs_sorting": needs_sorting(entry, meta_entry),
         "finished": is_finished,
         "finished_at": finished.get("finished_at") if is_finished else None,
         "rewatches": int(finished.get("rewatches") or 0) if finished else 0,

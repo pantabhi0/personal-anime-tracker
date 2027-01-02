@@ -573,7 +573,7 @@ def test_clean_move_has_no_warning(library, other_root):
 
     resp = move(http, key, other_root)
 
-    assert set(resp.get_json()) == {"ok", "key"}
+    assert set(resp.get_json()) == {"ok", "key", "folder"}
 
 
 # Short ids: Windows limits the size of the variable pytest puts them in.

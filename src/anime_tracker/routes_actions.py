@@ -1,4 +1,4 @@
-"""Action routes: play/open-folder/open-url/move.
+"""Action routes: play/open-folder/open-url/move/sort-later.
 
 Launches always go through ``playback`` argv builders and the injected
 launcher (``services.launcher(argv)`` in tests; a detached ``Popen``
@@ -13,14 +13,16 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify
 
-from anime_tracker import moves, playback, tracking
+from anime_tracker import metadata, moves, playback, tracking
 from anime_tracker.app import (
     TrackerServices,
     entry_view,
     error_response,
     json_body,
+    needs_sorting,
     require_entry,
 )
+from anime_tracker.settings import Root
 
 # What reading or replacing a state file raises: ValueError for bad JSON or
 # text, RecursionError for JSON nested too deeply.
@@ -214,19 +216,61 @@ def register(app, services: TrackerServices) -> None:
             return error_response("Destination is not a registered library folder.", 400)
         if Path(dest_root.path) == Path(entry.root.path):
             return error_response("That entry is already in that library folder.", 400)
-        old_key = tracking.entry_key(entry)
         try:
-            dest_path = moves.move_entry_files(entry.path, Path(dest_root.path))
+            dest_path, warning = _relocate(entry, dest_root)
         except moves.MoveError as exc:
-            # No state migration on failure (T7 ruling).
             return error_response(str(exc), 400)
-        new_key = tracking.entry_key(dest_path)
-        # The folder has moved, so the request succeeded whatever follows.
-        warning = _carry_over(old_key, new_key)
-        reply = {"ok": True, "key": new_key}
+        folder = dest_path.parent
+        reply = {
+            "ok": True,
+            "key": tracking.entry_key(dest_path),
+            "folder": None if folder == Path(dest_root.path) else folder.name,
+        }
         if warning is not None:
             reply["warning"] = warning
         return jsonify(reply)
+
+    @bp.post("/api/sort-later")
+    def sort_later():
+        with services.delete_lock:
+            sorted_count, failed, warnings = 0, [], []
+            for entry in services.get_entries():
+                if not needs_sorting(entry, _saved_meta(entry)):
+                    continue
+                try:
+                    _, warning = _relocate(entry, entry.root)
+                except moves.MoveError as exc:
+                    failed.append({"name": entry.name, "error": str(exc)})
+                    continue
+                sorted_count += 1
+                if warning is not None and warning not in warnings:
+                    warnings.append(warning)
+        reply = {"ok": True, "sorted": sorted_count, "failed": failed}
+        if warnings:
+            reply["warning"] = " ".join(warnings)
+        return jsonify(reply)
+
+    def _saved_meta(entry):
+        # get() reads a damaged details file as empty, so a move never fails on it.
+        record = services.meta_store.get(tracking.entry_key(entry)) or {}
+        return metadata.AniListEntry.from_dict(record.get("meta"))
+
+    def _relocate(entry, dest_root: Root) -> tuple[Path, str | None]:
+        """Move *entry* into *dest_root*: its new path, and any warning.
+
+        Raises ``moves.MoveError``, with no state carried over.
+        """
+        if dest_root.kind == "later":
+            meta_entry = _saved_meta(entry)
+            season = meta_entry.season_label if meta_entry else None
+            dest_path = moves.move_into_season(entry.path, Path(dest_root.path), season)
+        else:
+            dest_path = moves.move_entry_files(entry.path, Path(dest_root.path))
+        # The folder has moved, so the move succeeded whatever follows.
+        warning = _carry_over(tracking.entry_key(entry), tracking.entry_key(dest_path))
+        if entry.root.kind == "later":
+            moves.remove_empty_season_folder(entry.path.parent, Path(entry.root.path))
+        return dest_path, warning
 
     def _carry_over(old_key: str, new_key: str) -> str | None:
         """Re-key the state of a moved entry; the warning if any was not."""

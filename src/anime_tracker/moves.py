@@ -2,9 +2,11 @@
 
 Safety rules (spec §8.12 / Review Focus #2):
 
-- The destination is the destination root itself: the entry becomes
-  its direct child (``dest_root / entry_path.name``). A pre-existing
+- The entry becomes a direct child of the destination folder
+  (``dest_root / entry_path.name``): a library root, or a season folder
+  inside a Later root (:func:`move_into_season`). A pre-existing
   destination aborts — moves never overwrite or merge folders.
+- Season folders are removed only when empty (``os.rmdir``).
 - Same-volume moves are a single ``os.rename``.
 - Cross-volume moves copy the whole tree to a temporary sibling in
   the destination root, verify completeness (same relative file set
@@ -28,9 +30,16 @@ import uuid
 from pathlib import Path
 
 from anime_tracker import state
+from anime_tracker.library import is_season_folder
 from anime_tracker.picker import normalize_path_str
 
-__all__ = ["MoveError", "move_entry_files", "migrate_entry_state"]
+__all__ = [
+    "MoveError",
+    "move_entry_files",
+    "move_into_season",
+    "remove_empty_season_folder",
+    "migrate_entry_state",
+]
 
 
 class MoveError(Exception):
@@ -181,6 +190,53 @@ def move_entry_files(entry_path: Path, dest_root: Path) -> Path:
             "remain — delete the original manually when ready."
         ) from exc
     return dest
+
+
+def move_into_season(entry_path: Path, root: Path, season: str | None) -> Path:
+    """Move *entry_path* into the *season* folder of the Later root *root*.
+
+    An existing folder of that name in any letter case is reused. With no
+    season the entry goes directly into *root*. Raises :class:`MoveError`
+    as :func:`move_entry_files` does; a season folder made for a failed
+    move is removed again.
+    """
+    root = Path(root)
+    if season is None:
+        return move_entry_files(entry_path, root)
+    created = False
+    try:
+        folder = next(
+            (c for c in root.iterdir() if c.name.lower() == season.lower() and c.is_dir()),
+            None,
+        )
+        if folder is None:
+            folder = root / season
+            folder.mkdir()
+            created = True
+    except OSError as exc:
+        raise MoveError(
+            f"Could not create the season folder “{season}” in {root}: {exc}"
+        ) from exc
+    try:
+        return move_entry_files(entry_path, folder)
+    except BaseException:
+        if created:
+            _rmdir_if_empty(folder)
+        raise
+
+
+def remove_empty_season_folder(folder: Path, root: Path) -> None:
+    """Remove *folder* if it is an empty season folder directly inside *root*."""
+    folder = Path(folder)
+    if folder.parent == Path(root) and is_season_folder(folder.name):
+        _rmdir_if_empty(folder)
+
+
+def _rmdir_if_empty(folder: Path) -> None:
+    try:
+        os.rmdir(folder)  # refuses a folder with anything in it
+    except OSError:
+        pass
 
 
 def migrate_entry_state(

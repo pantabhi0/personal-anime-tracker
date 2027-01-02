@@ -398,3 +398,61 @@ def test_end_to_end_move_then_migrate_state(roots, tmp_path):
     assert state.read_json(meta_path, None) == {new_key: {"pinned_id": 1}}
     assert tracking.load_favorites(fav_path) == {new_key}
     assert (dest / "2.txt").exists()
+
+
+@pytest.fixture()
+def show(tmp_path):
+    folder = tmp_path / "Ongoing" / "Show"
+    _populate(folder, {"1.mkv": b"x"})
+    return folder
+
+
+@pytest.fixture()
+def later(tmp_path):
+    root = tmp_path / "Later"
+    root.mkdir()
+    return root
+
+
+def test_move_into_season_creates_the_folder(show, later):
+    assert moves.move_into_season(show, later, "Fall 2024") == later / "Fall 2024" / "Show"
+    assert not show.exists()
+
+
+def test_move_into_season_reuses_other_letter_case(show, later):
+    (later / "fall 2024").mkdir()
+    assert moves.move_into_season(show, later, "Fall 2024") == later / "fall 2024" / "Show"
+    assert [p.name for p in later.iterdir()] == ["fall 2024"]
+
+
+def test_move_without_season_goes_directly_into_later(show, later):
+    assert moves.move_into_season(show, later, None) == later / "Show"
+
+
+def test_failed_move_removes_only_a_new_season_folder(show, later, monkeypatch):
+    def fail(*_args):
+        raise moves.MoveError("no")
+    monkeypatch.setattr(moves, "move_entry_files", fail)
+    (later / "Summer 2024").mkdir()
+    for season in ("Fall 2024", "Summer 2024"):
+        with pytest.raises(moves.MoveError):
+            moves.move_into_season(show, later, season)
+    assert [p.name for p in later.iterdir()] == ["Summer 2024"]
+    assert show.is_dir()
+
+
+def test_file_in_the_way_of_a_season_folder(show, later):
+    (later / "Fall 2024").write_text("x")
+    with pytest.raises(moves.MoveError, match="Fall 2024"):
+        moves.move_into_season(show, later, "Fall 2024")
+    assert show.is_dir()
+
+
+def test_remove_empty_season_folder_is_careful(later):
+    for name in ("Fall 2024", "Spring 2024", "Maybe", "Maybe/Fall 2024"):
+        (later / name).mkdir()
+    (later / "Spring 2024" / "note.txt").write_text("x")
+    for folder in (later / "Fall 2024", later / "Spring 2024", later / "Maybe" / "Fall 2024", later / "Maybe", later):
+        moves.remove_empty_season_folder(folder, later)  # never raises
+    assert sorted(p.name for p in later.iterdir()) == ["Maybe", "Spring 2024"]
+    assert (later / "Maybe" / "Fall 2024").is_dir()

@@ -1519,3 +1519,87 @@ def test_show_lists_related_and_time_left(library_client, completed_root, make_f
     # No episode length: unknown, not zero.
     other = http.get("/api/show", query_string={"key": keys["Show B"]}).get_json()
     assert other["minutes_left"] is None and other["related"] == []
+
+
+# ---------------------------------------------------------------------------
+# Later folder: season folders
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def later(library_client, tmp_path):
+    """Show A (Fall 2024) in Completed, and an empty Later folder."""
+    http, fake, key = library_client
+    fake.by_id[1] = meta(season="FALL")
+    pin_show_a(http, fake, key)
+    root = tmp_path / "Later"
+    root.mkdir()
+    assert http.post("/api/roots", json={"path": str(root), "kind": "later"}).status_code == 200
+    return http, key, root
+
+
+def _save_details(http, path, **kwargs):
+    _services(http).meta_store.put(
+        tracking.entry_key(path),
+        {"pinned_id": None, "meta": meta(**kwargs).to_dict(), "fetched_at": time.time()},
+    )
+
+
+def test_move_to_later_and_back_keeps_everything(later, completed_root):
+    http, key, root = later
+    http.post("/api/watched", json={"key": key, "count": 1})
+    http.post("/api/fav", json={"key": key})
+    http.post("/api/flag", json={"key": key, "name": "on_hold", "value": True})
+    http.post("/api/finish", json={"key": key, "finished": True})
+
+    reply = http.post("/api/move", json={"key": key, "dest_root": str(root)}).get_json()
+    assert reply["folder"] == "Fall 2024"
+    assert (root / "Fall 2024" / "Show A" / "1.txt").is_file()
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert (entry["key"], entry["root_kind"], entry["needs_sorting"]) == (reply["key"], "later", False)
+
+    back = http.post("/api/move", json={"key": reply["key"], "dest_root": str(completed_root)}).get_json()
+    assert (back["key"], back["folder"]) == (key, None)
+    assert list(root.iterdir()) == []  # the empty season folder is gone
+    entry = http.get("/api/library").get_json()["entries"][0]
+    assert (entry["watched"], entry["favorite"], entry["on_hold"], entry["finished"]) == (1, True, True, True)
+    assert entry["season"] == "Fall 2024"
+    assert _services(http).meta_store.pinned_id(key) == 1
+    assert {r["key"] for r in tracking.read_history(_services(http).history_path)} == {key}
+
+
+def test_move_to_later_collision_leaves_everything(later, completed_root, make_files):
+    http, key, root = later
+    make_files(root, f"Fall 2024/Show A/{EP1}")
+    assert http.post("/api/move", json={"key": key, "dest_root": str(root)}).status_code == 400
+    assert (completed_root / "Show A" / EP1).is_file()
+
+
+def test_move_to_later_with_damaged_details_goes_directly_in(later):
+    http, key, root = later
+    _services(http).meta_path.write_text("{not json")
+    reply = http.post("/api/move", json={"key": key, "dest_root": str(root)}).get_json()
+    assert reply["folder"] is None
+    assert (root / "Show A" / EP1).is_file()
+
+
+def test_sort_later_sorts_loose_shows_and_names_failures(later, make_files):
+    http, _key, root = later
+    make_files(root, "B/B - 01.mkv", "C/C - 01.mkv", "Fall 2024/C/C - 01.mkv",
+               "No Details/x - 01.mkv", "Maybe/E/E - 01.mkv")
+    for name in ("B", "C", "Maybe/E"):
+        _save_details(http, root / name, season="FALL")
+    _services(http).invalidate()
+    entries = http.get("/api/library").get_json()["entries"]
+    assert sorted(e["name"] for e in entries if e["needs_sorting"]) == ["B", "C"]
+
+    foreign = http.post("/api/sort-later", headers={"Origin": "http://evil.example"})
+    assert foreign.status_code == 403
+    assert (root / "B").is_dir()
+
+    reply = http.post("/api/sort-later").get_json()
+    assert reply["sorted"] == 1
+    assert [f["name"] for f in reply["failed"]] == ["C"]
+    assert (root / "Fall 2024" / "B" / "B - 01.mkv").is_file()
+    for untouched in ("C", "No Details", "Maybe/E"):
+        assert (root / untouched).is_dir()
