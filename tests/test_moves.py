@@ -9,6 +9,9 @@ the source intact with no partial destination behind.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 from anime_tracker import moves, state, tracking
@@ -470,3 +473,46 @@ def test_season_named_show_with_known_season_moves(show, later):
     named = show.rename(show.parent / "Fall 2024")
     dest = later / "Fall 2024" / "Fall 2024"
     assert moves.move_into_season(named, later, "Fall 2024") == dest
+
+
+def _link(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=(link.parent / target).is_dir())
+    except OSError:
+        pytest.skip("symlinks are not available")
+
+
+def test_relative_link_entry_is_refused_and_leaves_no_season_folder(tmp_path, later):
+    (tmp_path / "Ongoing").mkdir()
+    _populate(tmp_path / "store" / "A", {"1.mkv": b"x"})
+    entry = tmp_path / "Ongoing" / "A"
+    _link(entry, Path("../store/A"))
+    with pytest.raises(moves.MoveError, match="“A” is a relative link"):
+        moves.move_into_season(entry, later, "Fall 2024")
+    assert (entry / "1.mkv").is_file()
+    assert list(later.iterdir()) == []
+
+
+def test_relative_episode_link_is_refused(show, later, tmp_path):
+    (tmp_path / "store").mkdir()
+    (tmp_path / "store" / "2.mkv").write_bytes(b"x")
+    _link(show / "2.mkv", Path("../../store/2.mkv"))
+    with pytest.raises(moves.MoveError, match="2.mkv"):
+        moves.move_into_season(show, later, "Fall 2024")
+    assert (show / "2.mkv").is_file()
+    assert list(later.iterdir()) == []
+
+
+@pytest.mark.parametrize("target", ["absolute", "1.mkv", "../Show/1.mkv", "gone.mkv"])
+def test_links_that_keep_working_still_move(show, later, target):
+    _link(show / "2.mkv", show.parent.parent / "Later" if target == "absolute" else Path(target))
+    dest = moves.move_into_season(show, later, "Fall 2024")
+    assert os.path.islink(dest / "2.mkv")
+    assert (dest / "2.mkv").exists() == (target != "gone.mkv")
+
+
+def test_absolute_link_entry_still_moves(tmp_path, later):
+    _populate(tmp_path / "store" / "A", {"1.mkv": b"x"})
+    entry = tmp_path / "A"
+    _link(entry, tmp_path / "store" / "A")
+    assert (moves.move_into_season(entry, later, None) / "1.mkv").is_file()

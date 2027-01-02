@@ -105,6 +105,39 @@ def _remove_quietly(path: Path) -> None:
         pass
 
 
+def _check_relative_links(entry_path: Path, dest: Path) -> None:
+    """Raise ``MoveError`` if renaming *entry_path* to *dest* would break a link.
+
+    Checks the entry and every link inside it. A relative link that works
+    now must lead to the same file from its new place; *dest* does not exist
+    yet, so targets inside it are looked up at their present location.
+    """
+    old_base = os.path.realpath(entry_path)
+    new_base = os.path.join(os.path.realpath(dest.parent), dest.name)
+    if os.path.islink(entry_path):
+        links = [(str(entry_path), new_base)]  # what it points at stays put
+    else:
+        links = []
+        for folder, dirs, files in os.walk(entry_path):  # does not follow links
+            for name in dirs + files:
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    links.append((path, os.path.join(new_base, os.path.relpath(path, entry_path))))
+    for link, new_link in links:
+        target = os.readlink(link)
+        if os.path.isabs(target) or not os.path.exists(link):
+            continue
+        found = os.path.normpath(os.path.join(os.path.dirname(new_link), target))
+        if found == new_base or found.startswith(new_base + os.sep):
+            found = old_base + found[len(new_base):]
+        if not (os.path.exists(found) and os.path.samefile(found, link)):
+            shown = entry_path.name if link == str(entry_path) else os.path.relpath(link, entry_path)
+            raise MoveError(
+                f"“{shown}” is a relative link that would stop working in the new "
+                f"place, so “{entry_path.name}” was not moved."
+            )
+
+
 def move_entry_files(entry_path: Path, dest_root: Path) -> Path:
     """Move the entry folder *entry_path* into *dest_root*.
 
@@ -114,7 +147,8 @@ def move_entry_files(entry_path: Path, dest_root: Path) -> Path:
     when the source is missing/not a directory, the destination root
     is missing/not a directory, the destination already exists, the
     entry is already a direct child of the destination root, or the
-    destination root is the entry itself or inside it.
+    destination root is the entry itself or inside it, or a same-volume
+    move would break a relative link.
     """
     entry_path = Path(entry_path)
     dest_root = Path(dest_root)
@@ -153,6 +187,7 @@ def move_entry_files(entry_path: Path, dest_root: Path) -> Path:
         )
 
     if _same_volume(entry_path, dest_root):
+        _check_relative_links(entry_path, dest)
         try:
             os.rename(entry_path, dest)
         except OSError as exc:
